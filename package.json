@@ -1,0 +1,7 @@
+{
+  "name": "ritme-pwa",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Ritme: demo prototipe pendamping konsistensi belajar (Kelompok 5)",
+  "scripts": { "test": "node --test test/engine.test.js", "start": "python -m http.server 5173" }
+}

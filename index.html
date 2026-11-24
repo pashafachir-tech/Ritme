@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="id">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#f2f1fb">
+  <meta name="description" content="Ritme: pendamping konsistensi belajar mahasiswa (demo prototipe Kelompok 5)">
+  <title>Ritme</title>
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" href="icons/icon-192.png">
+  <link rel="apple-touch-icon" href="icons/icon-192.png">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <div id="app">
+    <div id="testbar"></div>
+    <main id="view" aria-live="polite"></main>
+    <nav id="nav" aria-label="Navigasi utama"></nav>
+    <div id="onb"></div>
+    <div id="sheetWrap"></div>
+    <input type="file" id="impfile" accept="application/json,.json" hidden>
+    <div id="toast" role="status"></div>
+  </div>
+  <noscript>Ritme membutuhkan JavaScript.</noscript>
+  <script src="engine.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

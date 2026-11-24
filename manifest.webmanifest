@@ -1,0 +1,17 @@
+{
+  "name": "Ritme – Pendamping Konsistensi Belajar",
+  "short_name": "Ritme",
+  "description": "Jadwal belajar otomatis yang tetap bisa kamu geser. Demo prototipe Kelompok 5.",
+  "lang": "id",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#f2f1fb",
+  "theme_color": "#f2f1fb",
+  "icons": [
+    { "src": "icons/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+    { "src": "icons/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
+    { "src": "icons/icon-maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+  ]
+}
