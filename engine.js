@@ -7,16 +7,38 @@
 })(typeof self !== 'undefined' ? self : this, function () {
   'use strict';
   const MIN = 60000, HOUR = 3600000, DAY = 86400000;
+  const CURRENT_SCHEMA = 2;
+  const MAX_DURATION_MIN = 10080;
+  const MAX_PLAN_DAYS = 180;
 
   /* ---------- waktu ---------- */
   const dayStart = (ts) => { const d = new Date(ts); d.setHours(0, 0, 0, 0); return d.getTime(); };
   const addDays = (ts, n) => { const d = new Date(ts); d.setDate(d.getDate() + n); return d.getTime(); };
-  const toMin = (hhmm) => { const [h, m] = String(hhmm).split(':').map(Number); return h * 60 + (m || 0); };
+  const toMin = (hhmm) => {
+    const m = /^(\d{1,2}):(\d{2})$/.exec(String(hhmm || '').trim());
+    if (!m) return 0;
+    const h = Math.min(24, Math.max(0, parseInt(m[1], 10)));
+    const mm = h === 24 ? 0 : Math.min(59, Math.max(0, parseInt(m[2], 10)));
+    return h * 60 + mm;
+  };
   const atMin = (dayTs, minutes) => { const d = new Date(dayTs); d.setHours(0, minutes, 0, 0); return d.getTime(); };
   const ceil5 = (ts) => Math.ceil(ts / (5 * MIN)) * 5 * MIN;
   const floor5 = (ts) => Math.floor(ts / (5 * MIN)) * 5 * MIN;
+  const ceil30 = (ts) => Math.ceil(ts / (30 * MIN)) * 30 * MIN;
   const pad = (n) => String(n).padStart(2, '0');
   const fmtTime = (ts) => { const d = new Date(ts); return pad(d.getHours()) + ':' + pad(d.getMinutes()); };
+  const fmtLocalYMD = (ts) => { const d = new Date(ts); return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()); };
+  function parseLocalDT(str) {
+    const s = String(str || '').trim();
+    const m = /^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2}))?$/.exec(s);
+    if (!m) return NaN;
+    const y = parseInt(m[1], 10), mo = parseInt(m[2], 10) - 1, day = parseInt(m[3], 10);
+    const hh = m[4] ? parseInt(m[4], 10) : 0, mm = m[5] ? parseInt(m[5], 10) : 0;
+    if (hh > 23 || mm > 59) return NaN;
+    const d = new Date(y, mo, day, hh, mm, 0, 0);
+    if (d.getFullYear() !== y || d.getMonth() !== mo || d.getDate() !== day) return NaN;
+    return d.getTime();
+  }
   const fmtDay = (ts) => new Date(ts).toLocaleDateString('id-ID', { weekday: 'long', day: 'numeric', month: 'long' });
   const fmtDayShort = (ts) => new Date(ts).toLocaleDateString('id-ID', { weekday: 'short', day: 'numeric', month: 'short' });
   const fmtDur = (m) => {
@@ -29,8 +51,10 @@
   /* ---------- pecah durasi ---------- */
   function splitDuration(total, block) {
     const out = [];
-    let left = Math.max(0, Math.round(total));
-    block = Math.max(5, block | 0);
+    const safeTotal = Number.isFinite(Number(total)) ? Number(total) : 0;
+    let left = Math.min(MAX_DURATION_MIN, Math.max(0, Math.round(safeTotal)));
+    const safeBlock = Number.isFinite(Number(block)) ? Number(block) : 30;
+    block = Math.min(240, Math.max(5, Math.round(safeBlock)));
     while (left > 0) { const d = Math.min(block, left); out.push(d); left -= d; }
     return out;
   }
@@ -64,14 +88,15 @@
   }
   const blocksBusy = (blocks) => blocks.map((b) => ({ s: b.start, e: b.start + b.dur * MIN, id: b.id }));
 
-  /* potongan waktu kosong dalam satu hari. p=0: jam belajar rutin (diprioritaskan), p=1: lainnya */
+  /* potongan waktu kosong dalam satu hari. p=0: jam belajar rutin (diprioritaskan), p=1: jam wajar, p=2: lainnya */
   function dayFree(day, S, from, to, fixed, blocks) {
-    let base = [{ s: Math.max(atMin(day, toMin(S.dayStart)), from), e: Math.min(atMin(day, toMin(S.dayEnd)), to) }];
+    const dStart = (S && S.dayStart) || '00:00', dEnd = (S && S.dayEnd) || '24:00';
+    let base = [{ s: Math.max(atMin(day, toMin(dStart)), from), e: Math.min(atMin(day, toMin(dEnd)), to) }];
     base = base.filter((x) => x.e > x.s);
     const free = subtract(base, fixedBusy(day, fixed).concat(blocksBusy(blocks)));
-    const pref = (S.studyWindows || []).map((w) => ({ s: atMin(day, toMin(w.start)), e: atMin(day, toMin(w.end)) }));
-    const good = [{ s: atMin(day, toMin(S.goodStart || '08:00')), e: atMin(day, toMin(S.goodEnd || '21:00')) }];
-    const anchor = atMin(day, (S.studyWindows && S.studyWindows[0]) ? toMin(S.studyWindows[0].start) : 19 * 60);
+    const pref = ((S && S.studyWindows) || []).map((w) => ({ s: atMin(day, toMin(w.start)), e: atMin(day, toMin(w.end)) })).filter((w) => w.e > w.s);
+    const good = [{ s: atMin(day, toMin((S && S.goodStart) || '08:00')), e: atMin(day, toMin((S && S.goodEnd) || '21:00')) }];
+    const anchor = atMin(day, (S && S.studyWindows && S.studyWindows[0]) ? toMin(S.studyWindows[0].start) : 19 * 60);
     const rest = subtract(free, pref);
     /* p=0 jam belajar rutin, p=1 jam wajar (dekat jam belajar rutin), p=2 terlalu pagi/malam */
     const pieces = intersect(free, pref).map((x) => ({ ...x, p: 0 }))
@@ -83,6 +108,35 @@
       .sort((a, b) => a.p - b.p || (a.p === 1 ? Math.abs(a.s - anchor) - Math.abs(b.s - anchor) : 0) || a.s - b.s);
   }
   const sumLen = (pieces) => pieces.reduce((s, x) => s + (x.e - x.s) / MIN, 0);
+
+  function isInStudyWindow(start, dur, S) {
+    const wins = (S && S.studyWindows) || [];
+    if (!wins.length) return false;
+    const day = dayStart(start), end = start + dur * MIN;
+    return wins.some((w) => {
+      const ws = atMin(day, toMin(w.start)), we = atMin(day, toMin(w.end));
+      return we > ws && start >= ws && end <= we;
+    });
+  }
+
+  function nextRoutineStart(now, S) {
+    const wins = (S && S.studyWindows) || [];
+    if (!wins.length) return Infinity;
+    let best = Infinity;
+    const base = dayStart(now);
+    for (let i = 0; i < 8; i++) {
+      const d = addDays(base, i);
+      for (const w of wins) {
+        const ws = atMin(d, toMin(w.start)), we = atMin(d, toMin(w.end));
+        if (we > now && we > ws) {
+          const s = Math.max(ws, ceil5(now));
+          if (s < we && s < best) best = s;
+        }
+      }
+      if (best < Infinity) break;
+    }
+    return best;
+  }
 
   /* total waktu bebas (menit) antara dua waktu, di dalam jam aktif */
   function freeMinutes(from, to, S, fixed, blocks) {
@@ -96,79 +150,163 @@
 
   /**
    * schedule: menempatkan blok untuk tugas yang masih punya sisa menit.
+   * Sistem 3-Tier Fallback:
+   * 1) Jam belajar rutin sebelum tenggat
+   * 2) Pre-routine / mepet tenggat (slot kosong dari ceil30(now) sampai tenggat, ditandai outsideRoutine: true)
+   * 3) Rescue / Bank Blok (mengembalikan unplaced agar tidak hilang jadi 0/0)
    * opts: { now, tasks, blocks (blok yang dipertahankan), fixed, settings, idGen }
-   * return: { placed, warnings }
+   * return: { placed, unplaced, warnings }
    */
   function schedule(opts) {
     const { now, tasks, fixed, settings: S, idGen } = opts;
-    const all = opts.blocks.slice();
-    const placed = [], warnings = [];
-    const order = tasks.slice().sort((a, b) =>
-      a.deadline - b.deadline || b.weight - a.weight || b.durationMin - a.durationMin || (a.id < b.id ? -1 : 1));
+    const all = (opts.blocks || []).slice();
+    const placed = [], unplaced = [], warnings = [];
+    const order = (tasks || []).slice()
+      .filter((t) => t && Number.isFinite(t.deadline) && Number.isFinite(t.durationMin) && t.durationMin > 0)
+      .sort((a, b) => a.deadline - b.deadline || (b.weight || 1) - (a.weight || 1) || b.durationMin - a.durationMin || (a.id < b.id ? -1 : 1));
+
+    const ceil30InPiece = (piece, dur) => {
+      const aligned = ceil30(piece.s);
+      if (aligned + dur * MIN <= piece.e) return aligned;
+      return piece.s;
+    };
 
     for (const t of order) {
       const have = all.filter((b) => b.taskId === t.id).reduce((s, b) => s + b.dur, 0);
-      const need = Math.round(t.durationMin - have);
+      const need = Math.min(MAX_DURATION_MIN, Math.round(t.durationMin - have));
       if (need <= 0) continue;
-      const from = ceil5(now + ((S.leadMin == null ? 30 : S.leadMin) * MIN));
-      if (t.deadline <= from) { warnings.push({ taskId: t.id, type: 'lewat', missing: need }); continue; }
-      let to = t.deadline - (S.bufferMin || 0) * MIN;
-      if (to <= from) { to = t.deadline; warnings.push({ taskId: t.id, type: 'tanpa_buffer', missing: 0 }); }
 
-      const durs = splitDuration(need, t.blockMin || S.blockMin);
-      const days = [];
-      for (let d = dayStart(from); d < to; d = addDays(d, 1)) days.push(d);
+      const durs = splitDuration(need, t.blockMin || (S && S.blockMin) || 30);
+      if (!durs.length) continue;
 
-      const info = (d, ignoreTaskCap, ignoreDayCap) => {
-        const pieces = dayFree(d, S, from, to, fixed, all);
+      const from1 = ceil5(now + (((S && S.leadMin != null) ? S.leadMin : 30) * MIN));
+      const from2 = ceil30(now);
+      if (t.deadline <= now) {
+        warnings.push({ taskId: t.id, type: 'lewat', missing: need });
+        durs.forEach((dur) => unplaced.push({ id: idGen(), taskId: t.id, dur, reason: 'lewat' }));
+        continue;
+      }
+
+      let to1 = t.deadline - ((S && S.bufferMin) || 0) * MIN;
+      if (to1 <= from1) {
+        to1 = t.deadline;
+        warnings.push({ taskId: t.id, type: 'tanpa_buffer', missing: 0 });
+      }
+
+      const hasRoutine = Array.isArray(S && S.studyWindows) && S.studyWindows.length > 0;
+      const routineFirst = nextRoutineStart(now, S);
+      const deadlineBeforeRoutine = !hasRoutine || t.deadline <= routineFirst;
+
+      const buildDays = (fromBound, toBound) => {
+        const list = [];
+        if (toBound <= fromBound) return list;
+        const capEnd = Math.min(toBound, addDays(dayStart(fromBound), MAX_PLAN_DAYS));
+        for (let d = dayStart(fromBound); d < capEnd; d = addDays(d, 1)) list.push(d);
+        return list;
+      };
+
+      const info = (d, fromBound, toBound, onlyRoutine, ignoreTaskCap, ignoreDayCap) => {
+        let pieces = dayFree(d, S, fromBound, toBound, fixed, all);
+        if (onlyRoutine) pieces = pieces.filter((x) => x.p === 0);
         const taskLoad = all.filter((b) => b.taskId === t.id && dayStart(b.start) === d).reduce((s, b) => s + b.dur, 0);
         const cap = Math.min(
           sumLen(pieces),
-          ignoreTaskCap ? Infinity : (S.maxTaskMinPerDay || 120) - taskLoad,
-          ignoreDayCap ? Infinity : (S.maxDayMin || 360) - dayLoad(all, d));
+          ignoreTaskCap ? Infinity : ((S && S.maxTaskMinPerDay) || 120) - taskLoad,
+          ignoreDayCap ? Infinity : ((S && S.maxDayMin) || 360) - dayLoad(all, d));
         return { d, pieces, cap };
       };
 
-      /* langkah 1: bagi rata ke hari-hari (mulai dari hari paling awal) */
-      const caps = days.map((d) => info(d, false, false));
-      const assign = days.map(() => []);
-      const leftover = [];
-      let idx = 0;
-      for (const dur of durs) {
-        let found = -1;
-        for (let tries = 0; tries < caps.length; tries++) {
-          const k = idx % caps.length; idx++;
-          if (caps[k].cap >= dur) { found = k; break; }
-        }
-        if (found < 0) { leftover.push(dur); continue; }
-        caps[found].cap -= dur; assign[found].push(dur);
-      }
-
-      const place = (k, dur, pieces) => {
+      const placeInPieces = (dur, pieces, align30) => {
         const piece = pieces.find((x) => (x.e - x.s) / MIN >= dur);
         if (!piece) return false;
-        const b = { id: idGen(), taskId: t.id, start: piece.s, dur, done: false, locked: false, moved: false };
-        piece.s += dur * MIN; all.push(b); placed.push(b);
+        const start = align30 ? ceil30InPiece(piece, dur) : piece.s;
+        const b = {
+          id: idGen(),
+          taskId: t.id,
+          start,
+          dur,
+          done: false,
+          locked: false,
+          moved: false,
+          outsideRoutine: !isInStudyWindow(start, dur, S),
+        };
+        if (start > piece.s) piece.e = piece.e; // split handled below via dayFree refresh or shrinking piece
+        piece.s = start + dur * MIN;
+        all.push(b); placed.push(b);
         return true;
       };
-      days.forEach((d, k) => {
-        const pieces = dayFree(d, S, from, to, fixed, all);
-        assign[k].forEach((dur) => { if (!place(k, dur, pieces)) leftover.push(dur); });
-      });
 
-      /* langkah 2-3: sisa blok. Pertama patuhi batas harian, lalu longgarkan */
-      for (const pass of [1, 2]) {
-        for (let i = leftover.length - 1; i >= 0; i--) {
-          const dur = leftover[i];
-          for (const d of days) {
-            const f = info(d, pass >= 1, pass >= 2);
-            if (f.cap >= dur && place(0, dur, f.pieces)) { leftover.splice(i, 1); break; }
+      let leftover = durs.slice();
+
+      /* ---------- TIER 1: Jam belajar rutin sebelum tenggat ---------- */
+      if (hasRoutine && to1 > from1 && !deadlineBeforeRoutine) {
+        const days1 = buildDays(from1, to1);
+        if (days1.length) {
+          const caps = days1.map((d) => info(d, from1, to1, true, false, false));
+          const assign = days1.map(() => []);
+          const nextLeftover = [];
+          let idx = 0;
+          for (const dur of leftover) {
+            let found = -1;
+            for (let tries = 0; tries < caps.length; tries++) {
+              const k = idx % caps.length; idx++;
+              if (caps[k].cap >= dur) { found = k; break; }
+            }
+            if (found < 0) { nextLeftover.push(dur); continue; }
+            caps[found].cap -= dur; assign[found].push(dur);
+          }
+          days1.forEach((d, k) => {
+            const pieces = dayFree(d, S, from1, to1, fixed, all).filter((x) => x.p === 0);
+            assign[k].forEach((dur) => { if (!placeInPieces(dur, pieces, false)) nextLeftover.push(dur); });
+          });
+          leftover = nextLeftover;
+
+          for (const pass of [1, 2]) {
+            for (let i = leftover.length - 1; i >= 0; i--) {
+              const dur = leftover[i];
+              for (const d of days1) {
+                const f = info(d, from1, to1, true, pass >= 1, pass >= 2);
+                if (f.cap >= dur && placeInPieces(dur, f.pieces, false)) { leftover.splice(i, 1); break; }
+              }
+            }
           }
         }
       }
-      if (leftover.length) warnings.push({ taskId: t.id, type: 'kapasitas', missing: leftover.reduce((s, x) => s + x, 0) });
+
+      /* ---------- TIER 2: Pre-routine / di luar jam rutin / mepet tenggat ---------- */
+      if (leftover.length) {
+        const tier2From = deadlineBeforeRoutine ? from2 : from1;
+        const tier2To = deadlineBeforeRoutine ? t.deadline : to1;
+        const passes = [
+          { f: tier2From, t: tier2To, itc: false, idc: false, a30: deadlineBeforeRoutine },
+          { f: tier2From, t: tier2To, itc: true, idc: false, a30: deadlineBeforeRoutine },
+          { f: tier2From, t: tier2To, itc: true, idc: true, a30: deadlineBeforeRoutine },
+          { f: from2, t: t.deadline, itc: true, idc: true, a30: true },
+        ];
+        for (const p of passes) {
+          if (!leftover.length) break;
+          const days2 = buildDays(p.f, p.t);
+          for (let i = 0; i < leftover.length; ) {
+            const dur = leftover[i];
+            let ok = false;
+            for (const d of days2) {
+              const f = info(d, p.f, p.t, false, p.itc, p.idc);
+              if (f.cap >= dur && placeInPieces(dur, f.pieces, p.a30)) { ok = true; break; }
+            }
+            if (ok) leftover.splice(i, 1);
+            else i++;
+          }
+        }
+      }
+
+      /* ---------- TIER 3: Rescue / Bank Blok (Perlu Dijadwalkan) ---------- */
+      if (leftover.length) {
+        const miss = leftover.reduce((s, x) => s + x, 0);
+        warnings.push({ taskId: t.id, type: t.deadline <= from1 ? 'lewat' : 'kapasitas', missing: miss });
+        leftover.forEach((dur) => unplaced.push({ id: idGen(), taskId: t.id, dur, reason: t.deadline <= from1 ? 'lewat' : 'penuh' }));
+      }
     }
-    return { placed, warnings };
+    return { placed, unplaced, warnings };
   }
 
   /* ---------- status tugas ---------- */
@@ -191,10 +329,10 @@
     }
     const tasks = state.tasks.filter((t) => !t.archived && inScope(t.id) && !isTaskDone(t, keep));
     const res = schedule({ now, tasks, blocks: keep, fixed: state.fixed, settings: state.settings, idGen });
-    return { blocks: keep.concat(res.placed), warnings: res.warnings, missed };
+    return { blocks: keep.concat(res.placed), unplaced: res.unplaced, warnings: res.warnings, missed };
   }
 
-  /* cari slot kosong terdekat untuk blok (dur menit) di hari tertentu */
+  /* cari slot kosong terdekat untuk blok (dur menit) di hari tertentu, utamakan grid 30 menit */
   function findSlot(day, dur, nearMin, state, now, excludeId, limitTs) {
     const S = state.settings;
     const blocks = state.blocks.filter((b) => b.id !== excludeId);
@@ -203,20 +341,36 @@
       .filter((x) => (x.e - x.s) / MIN >= dur).sort((a, b) => a.s - b.s);
     if (!pieces.length) return null;
     const want = atMin(day, nearMin);
-    let best = null, bestD = Infinity;
+
+    let best30 = null, bestD30 = Infinity;
+    let best5 = null, bestD5 = Infinity;
     for (const x of pieces) {
-      const cand = Math.min(Math.max(want, x.s), x.e - dur * MIN);
-      const c = ceil5(cand) > x.e - dur * MIN ? x.s : ceil5(cand);
+      const maxStart = x.e - dur * MIN;
+      // kandidat kelipatan 30 menit terdekat
+      const base30 = Math.min(Math.max(want, x.s), maxStart);
+      const lo30 = Math.floor((base30 - day) / (30 * MIN)) * 30 * MIN + day;
+      const hi30 = Math.ceil((base30 - day) / (30 * MIN)) * 30 * MIN + day;
+      for (const c30 of [lo30, hi30, ceil30(x.s)]) {
+        if (c30 >= x.s && c30 <= maxStart) {
+          const dd = Math.abs(c30 - want);
+          if (dd < bestD30) { bestD30 = dd; best30 = c30; }
+        }
+      }
+      // fallback kelipatan 5 menit terdekat
+      const cand = Math.min(Math.max(want, x.s), maxStart);
+      const c = ceil5(cand) > maxStart ? x.s : ceil5(cand);
       const dd = Math.abs(c - want);
-      if (dd < bestD) { bestD = dd; best = c; }
+      if (dd < bestD5) { bestD5 = dd; best5 = c; }
     }
-    return best;
+    return best30 != null ? best30 : best5;
   }
 
-  /* apakah blok (start, dur) bentrok dengan jadwal tetap / blok lain? */
+  /* apakah blok (start, dur) bentrok dengan jadwal tetap / blok lain? Mendukung rentang lintas tengah malam */
   function conflict(start, dur, state, excludeId) {
-    const e = start + dur * MIN, day = dayStart(start);
-    const busy = fixedBusy(day, state.fixed).concat(blocksBusy(state.blocks.filter((b) => b.id !== excludeId)));
+    const e = start + dur * MIN, d1 = dayStart(start), d2 = dayStart(Math.max(start, e - 1));
+    let fx = fixedBusy(d1, state.fixed);
+    if (d2 !== d1) fx = fx.concat(fixedBusy(d2, state.fixed));
+    const busy = fx.concat(blocksBusy((state.blocks || []).filter((b) => b.id !== excludeId)));
     const hit = busy.find((x) => start < x.e && e > x.s);
     return hit || null;
   }
@@ -364,10 +518,71 @@
     return L.join('\r\n') + '\r\n';
   }
 
+  /* ---------- migrasi state localStorage ---------- */
+  function migrateState(raw, defaultFactory) {
+    const base = typeof defaultFactory === 'function' ? defaultFactory() : {
+      v: 1, schemaVersion: CURRENT_SCHEMA,
+      settings: { dayStart: '00:00', dayEnd: '24:00', goodStart: '08:00', goodEnd: '21:00', leadMin: 30, scoreMode: 'sisa', calMode: 'simple', calView: 'list', theme: 'auto', planBQuota: 3, jedaQuota: 1, blockMin: 30, maxTaskMinPerDay: 120, maxDayMin: 360, bufferMin: 60, studyWindows: [{ start: '19:00', end: '21:00' }] },
+      fixed: [], tasks: [], blocks: [], log: [], checkin: {}, ui: {}, jeda: {}, test: null, onboarded: false, createdAt: Date.now(),
+    };
+    let s = raw;
+    if (typeof s === 'string') {
+      try { s = JSON.parse(s); } catch (e) { return base; }
+    }
+    if (!s || typeof s !== 'object' || Array.isArray(s)) return base;
+    if (!Array.isArray(s.tasks) || !Array.isArray(s.blocks)) return base;
+
+    const prevSchema = Number(s.schemaVersion || 0);
+    const settings = { ...base.settings, ...(s.settings && typeof s.settings === 'object' ? s.settings : {}) };
+    if (prevSchema < 2) {
+      if (settings.dayStart === '06:00' || settings.dayStart === '07:00') settings.dayStart = '00:00';
+      if (settings.dayEnd === '21:00' || settings.dayEnd === '22:00') settings.dayEnd = '24:00';
+    }
+    if (!settings.dayStart) settings.dayStart = '00:00';
+    if (!settings.dayEnd) settings.dayEnd = '24:00';
+    if (!Array.isArray(settings.studyWindows)) settings.studyWindows = base.settings.studyWindows;
+    settings.studyWindows = settings.studyWindows.filter((w) => w && typeof w.start === 'string' && typeof w.end === 'string' && toMin(w.end) > toMin(w.start));
+
+    const tasks = s.tasks.filter((t) => t && typeof t === 'object' && typeof t.id === 'string' && Number.isFinite(Number(t.deadline)))
+      .map((t) => ({
+        ...t,
+        durationMin: Math.min(MAX_DURATION_MIN, Math.max(5, Math.round(Number(t.durationMin) || 30))),
+        fullDurationMin: Math.min(MAX_DURATION_MIN, Math.max(5, Math.round(Number(t.fullDurationMin || t.durationMin) || 30))),
+        blockMin: Math.min(240, Math.max(5, Math.round(Number(t.blockMin) || settings.blockMin || 30))),
+      }));
+
+    const blocks = s.blocks.filter((b) => b && typeof b === 'object' && typeof b.id === 'string' && Number.isFinite(Number(b.start)) && Number(b.dur) > 0)
+      .map((b) => ({
+        ...b,
+        start: Number(b.start),
+        dur: Math.min(240, Math.max(5, Math.round(Number(b.dur)))),
+        outsideRoutine: b.outsideRoutine !== undefined ? !!b.outsideRoutine : !isInStudyWindow(Number(b.start), Number(b.dur), settings),
+      }));
+
+    const fixed = Array.isArray(s.fixed) ? s.fixed.filter((f) => f && typeof f === 'object' && Array.isArray(f.days) && f.start && f.end) : [];
+
+    return {
+      ...base,
+      ...s,
+      v: 1,
+      schemaVersion: CURRENT_SCHEMA,
+      settings,
+      fixed,
+      tasks,
+      blocks,
+      log: Array.isArray(s.log) ? s.log.slice(-2000) : [],
+      checkin: s.checkin && typeof s.checkin === 'object' ? s.checkin : {},
+      ui: s.ui && typeof s.ui === 'object' ? s.ui : {},
+      jeda: s.jeda && typeof s.jeda === 'object' ? s.jeda : {},
+      onboarded: s.onboarded === undefined ? true : !!s.onboarded,
+      createdAt: Number.isFinite(Number(s.createdAt)) ? Number(s.createdAt) : Date.now(),
+    };
+  }
+
   return {
-    parseQuick, explain, toICS,
-    MIN, HOUR, DAY,
-    dayStart, addDays, toMin, atMin, ceil5, fmtTime, fmtDay, fmtDayShort, fmtDur,
+    parseQuick, explain, toICS, migrateState, isInStudyWindow,
+    MIN, HOUR, DAY, CURRENT_SCHEMA,
+    dayStart, addDays, toMin, atMin, ceil5, ceil30, fmtTime, fmtLocalYMD, parseLocalDT, fmtDay, fmtDayShort, fmtDur,
     splitDuration, dayFree, freeMinutes, schedule, replan, findSlot, conflict,
     doneMin, remainingMin, isTaskDone, urgency, beban, dampak, LEVEL_LABEL,
   };

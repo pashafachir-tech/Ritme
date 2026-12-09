@@ -5,10 +5,12 @@
   const MIN = E.MIN, DAYMS = E.DAY;
   const KEY = 'ritme.v1';
   const PALETTE = ['#c7bafc', '#ffdc8f', '#a9ecd2', '#ffc0aa', '#bcd3ff', '#f2bff4'];
-  const PX15 = 16; // tinggi piksel untuk 15 menit
+  const PX15 = 22; // tinggi piksel untuk 15 menit (44px per slot 30 menit)
   const DAYNAMES = ['Min', 'Sen', 'Sel', 'Rab', 'Kam', 'Jum', 'Sab'];
+  const MONTHNAMES = ['Januari', 'Februari', 'Maret', 'April', 'Mei', 'Juni', 'Juli', 'Agustus', 'September', 'Oktober', 'November', 'Desember'];
   const uid = () => 'i' + Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
   const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  const escapeHtml = esc;
   const pad = (n) => String(n).padStart(2, '0');
 
   const I = (p) => `<span class="ic"><svg viewBox="0 0 24 24">${p}</svg></span>`;
@@ -22,12 +24,14 @@
     check: I('<path d="M5 12.5l4.5 4.5L19 7.5"/>'),
     lock: I('<rect x="6" y="11" width="12" height="9" rx="2"/><path d="M9 11V8a3 3 0 0 1 6 0v3"/>'),
     spark: I('<path d="M12 3l1.8 4.7L18.5 9.5l-4.7 1.8L12 16l-1.8-4.7L5.5 9.5l4.7-1.8z"/>'),
+    back: I('<path d="M15 18l-6-6 6-6"/>'),
   };
 
   /* ================= data ================= */
   const defaults = () => ({
     v: 1,
-    settings: { dayStart: '06:00', dayEnd: '22:00', goodStart: '08:00', goodEnd: '21:00', leadMin: 30, scoreMode: 'sisa', calMode: 'simple', calView: 'list', theme: 'auto', planBQuota: 3, jedaQuota: 1, blockMin: 30, maxTaskMinPerDay: 120, maxDayMin: 360, bufferMin: 60, studyWindows: [{ start: '19:00', end: '21:00' }] },
+    schemaVersion: E.CURRENT_SCHEMA || 2,
+    settings: { dayStart: '00:00', dayEnd: '24:00', goodStart: '08:00', goodEnd: '21:00', leadMin: 30, scoreMode: 'sisa', calMode: 'simple', calView: 'list', theme: 'auto', planBQuota: 3, jedaQuota: 1, blockMin: 30, maxTaskMinPerDay: 120, maxDayMin: 360, bufferMin: 60, studyWindows: [{ start: '19:00', end: '21:00' }] },
     fixed: [], tasks: [], blocks: [], log: [], checkin: {}, ui: {}, jeda: {}, test: null, onboarded: false, createdAt: Date.now(),
   });
   const mkTask = (o) => ({ id: uid(), name: '', course: '', deadline: 0, durationMin: 60, fullDurationMin: 60, weight: 2, type: 'tugas', gradePct: null,
@@ -55,16 +59,20 @@
     return s;
   }
   function load() {
-    try { const raw = localStorage.getItem(KEY); if (raw) { const s = JSON.parse(raw); if (s && s.v === 1) return s; } } catch (e) { /* abaikan */ }
-    return null;
+    try {
+      const raw = localStorage.getItem(KEY);
+      if (!raw) return null;
+      return E.migrateState(raw, defaults);
+    } catch (e) {
+      return null;
+    }
   }
   let S = load() || defaults();
-  if (S.onboarded === undefined) S.onboarded = true;
   normalize();
   const save = () => { try { localStorage.setItem(KEY, JSON.stringify(S)); } catch (e) { toast('Penyimpanan penuh atau diblokir browser.'); } };
   save();
 
-  const UI = { tab: 'today', calDay: E.dayStart(Date.now()), openTask: null, sheet: null, reflect: null, session: null, addDraft: null };
+  const UI = { tab: 'today', calDay: E.dayStart(Date.now()), openTask: null, sheet: null, reflect: null, session: null, addDraft: null, monthOpen: false, monthCursor: null, scrollToMin: null, justDoneId: null, justPlanB: false };
   const now = () => Date.now();
   const getTask = (id) => S.tasks.find((t) => t.id === id);
   const getBlock = (id) => S.blocks.find((b) => b.id === id);
@@ -92,12 +100,66 @@
   const fmtT = E.fmtTime, fmtDur = E.fmtDur;
   const range = (b) => fmtT(b.start) + '–' + fmtT(b.start + b.dur * MIN);
   const inputDT = (ts) => { const d = new Date(ts); return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()) + 'T' + pad(d.getHours()) + ':' + pad(d.getMinutes()); };
+  const parseLocalInputDT = (str) => {
+    const ts = E.parseLocalDT(str);
+    return Number.isFinite(ts) ? ts : NaN;
+  };
   const weekdayDate = (ts) => new Date(ts).toLocaleDateString('id-ID', { weekday: 'long', day: 'numeric', month: 'long' });
   const initials = (s) => (s || '?').trim().split(/\s+/).slice(0, 2).map((w) => w[0]).join('').toUpperCase();
   const bebanOf = (t) => E.beban(t, S.blocks, now(), S.settings.scoreMode);
   const activeTasks = () => S.tasks.filter((t) => !t.archived);
   const alertTasks = () => activeTasks().filter((t) => !E.isTaskDone(t, S.blocks) && bebanOf(t).level !== 'ringan')
     .sort((a, b) => bebanOf(b).score - bebanOf(a).score);
+
+  function blockSeqInfo(b) {
+    const list = S.blocks.filter((x) => x.taskId === b.taskId).slice().sort((a, c) => a.start - c.start || (a.id < c.id ? -1 : 1));
+    const idx = list.findIndex((x) => x.id === b.id);
+    return { idx: idx >= 0 ? idx + 1 : 1, total: Math.max(1, list.length) };
+  }
+  const isOutsideRoutine = (b) => !E.isInStudyWindow(b.start, b.dur, S.settings);
+
+  function unscheduledBank() {
+    const items = [];
+    for (const t of activeTasks()) {
+      const rem = E.remainingMin(t, S.blocks);
+      const undoneSched = S.blocks.filter((b) => b.taskId === t.id && !b.done).reduce((s, b) => s + b.dur, 0);
+      const missing = Math.max(0, Math.round(rem - undoneSched));
+      if (missing > 0) {
+        const blocks = E.splitDuration(missing, t.blockMin || S.settings.blockMin);
+        if (blocks.length) items.push({ task: t, missing, blocks });
+      }
+    }
+    return items;
+  }
+
+  /* ---------- manajemen history & tombol Back ---------- */
+  let skipNextPop = 0;
+  try {
+    if (!history.state || !history.state.ritme) history.replaceState({ ritme: 'root', tab: 'today' }, '');
+  } catch (e) { /* abaikan */ }
+
+  function pushNavHistory(layer, extra) {
+    try {
+      history.pushState({ ritme: layer, tab: UI.tab, ...(extra || {}) }, '');
+    } catch (e) { /* abaikan */ }
+  }
+
+  /* ---------- pembersih paksa drag pill / ghost ---------- */
+  let activeDragAbort = null;
+  function cleanupDragUI() {
+    if (typeof activeDragAbort === 'function') {
+      const fn = activeDragAbort;
+      activeDragAbort = null;
+      fn();
+    }
+    document.querySelectorAll('.tip, .slotghost').forEach((n) => n.remove());
+    document.querySelectorAll('.blk.dragging').forEach((n) => {
+      n.classList.remove('dragging');
+      n.style.transform = '';
+      n.style.transition = '';
+    });
+    document.querySelectorAll('.daychip.drop').forEach((c) => c.classList.remove('drop'));
+  }
 
   let toastTimer;
   function toast(msg, withUndo) {
@@ -109,44 +171,76 @@
   }
 
   /* ================= tampilan utama ================= */
-  function restoreScroll(v, scroll, winX, winY) {
+  function restoreScroll(v, scroll, tScroll, winX, winY) {
     if (typeof v.scrollTo === 'function') {
       try { v.scrollTo({ top: scroll, behavior: 'instant' }); } catch (e) { v.scrollTop = scroll; }
     } else {
       v.scrollTop = scroll;
     }
+    const ts = document.getElementById('timelineScroll');
+    if (ts && tScroll != null) {
+      if (typeof ts.scrollTo === 'function') {
+        try { ts.scrollTo({ top: tScroll, behavior: 'instant' }); } catch (e) { ts.scrollTop = tScroll; }
+      } else {
+        ts.scrollTop = tScroll;
+      }
+    }
     if (window.scrollX !== winX || window.scrollY !== winY) {
       try { window.scrollTo({ left: winX, top: winY, behavior: 'instant' }); } catch (e) { window.scrollTo(winX, winY); }
     }
   }
-  function render() {
+  function render(opts) {
+    cleanupDragUI();
     applyTheme();
     const v = document.getElementById('view');
-    const scroll = v.scrollTop, winX = window.scrollX, winY = window.scrollY;
+    const prevTs = document.getElementById('timelineScroll');
+    const scroll = v.scrollTop, tScroll = prevTs ? prevTs.scrollTop : 0, winX = window.scrollX, winY = window.scrollY;
+    v.className = (UI.tab === 'cal' && calView() === 'grid') ? 'cal-grid-mode' : '';
     v.innerHTML = ({ today: viewToday, cal: viewCal, tasks: viewTasks, set: viewSettings })[UI.tab]();
+    if (opts && opts.anim) {
+      v.classList.remove('view-anim');
+      void v.offsetWidth;
+      v.classList.add('view-anim');
+    }
     document.getElementById('nav').innerHTML = [
       ['today', ICON.home, 'Hari ini'], ['cal', ICON.cal, 'Kalender'], ['add', ICON.plus, 'Tambah tugas'], ['tasks', ICON.list, 'Tugas'], ['set', ICON.cog, 'Pengaturan'],
     ].map(([k, ic, lb]) => k === 'add'
       ? `<button class="fab" data-act="add" aria-label="${lb}">${ic}</button>`
       : `<button class="${UI.tab === k ? 'on' : ''}" data-act="tab" data-tab="${k}" aria-label="${lb}">${ic}</button>`).join('');
-    restoreScroll(v, scroll, winX, winY);
+    restoreScroll(v, scroll, tScroll, winX, winY);
     if (UI.tab === 'cal') { afterCal(); }
-    renderSheet(); renderOnb(); renderTestbar();
+    renderMonthModal(); renderSheet(); renderOnb(); renderTestbar();
+    if (UI.justDoneId) setTimeout(() => { UI.justDoneId = null; }, 400);
+    if (UI.justPlanB) setTimeout(() => { UI.justPlanB = false; }, 500);
   }
 
-  const header = (title, sub) => `<header class="top"><button class="icon-btn" data-act="tab" data-tab="cal" aria-label="Kalender">${ICON.cal}</button>
-    <div class="top-title">${title}${sub ? `<small>${sub}</small>` : ''}</div>
-    <button class="icon-btn" data-act="alerts" aria-label="Perlu perhatian">${ICON.bell}${alertTasks().length ? '<i class="dot"></i>' : ''}</button></header>`;
+  const header = (title, sub, opts) => {
+    const isSub = UI.tab !== 'today';
+    const left = isSub
+      ? `<div class="top-left"><button class="icon-btn" data-act="nav-back" aria-label="Kembali">${ICON.back}</button>${UI.tab === 'cal' ? `<button class="icon-btn" data-act="open-month" aria-label="Kalender bulanan">${ICON.cal}</button>` : ''}</div>`
+      : `<button class="icon-btn" data-act="open-month" aria-label="Kalender bulanan">${ICON.cal}</button>`;
+    const canMonth = UI.tab === 'today' || UI.tab === 'cal';
+    const mid = canMonth
+      ? `<button class="top-title top-btn" data-act="open-month" aria-label="Buka kalender bulanan">${esc(title)}${sub ? `<small>${esc(sub)} ▾</small>` : ''}</button>`
+      : `<div class="top-title">${esc(title)}${sub ? `<small>${esc(sub)}</small>` : ''}</div>`;
+    const right = (opts && opts.right) || `<button class="icon-btn" data-act="alerts" aria-label="Perlu perhatian">${ICON.bell}${alertTasks().length ? '<i class="dot"></i>' : ''}</button>`;
+    return `<header class="top">${left}${mid}${right}</header>`;
+  };
 
   /* ---------- hari ini ---------- */
   const moodLabel = (m) => ({ normal: 'kondisi normal', lelah: 'kondisi lelah', bising: 'lingkungan bising' }[m] || 'kondisi belum diisi');
 
   function blockCard(b, next) {
     const t = getTask(b.taskId) || { name: '?', course: '' };
-    return `<div class="bcard ${b.done ? 'done' : ''} ${next ? 'next' : ''}" data-act="open-block" data-id="${b.id}">
+    const seq = blockSeqInfo(b);
+    const outside = isOutsideRoutine(b);
+    const pop = UI.justDoneId === b.id ? 'pop' : '';
+    const planBFlash = (UI.justPlanB && t.planB) ? 'planb-flash' : '';
+    return `<div class="bcard ${b.done ? 'done' : ''} ${next ? 'next' : ''} ${planBFlash}" data-act="open-block" data-id="${b.id}">
       <div class="head"><div class="bico" style="background:${colorOf(b.taskId)}">${esc(initials(t.name))}</div>
-      <div class="bmid"><b>${esc(t.name)}</b><span>${range(b)} · ${fmtDur(b.dur)} · ${esc(t.course)}</span></div>
-      <button class="check ${b.done ? 'on' : ''}" data-act="toggle-done" data-id="${b.id}" aria-label="Tandai selesai">${ICON.check}</button></div>
+      <div class="bmid"><b>${esc(t.name)}</b><span>${range(b)} · ${fmtDur(b.dur)} · Blok ${seq.idx}/${seq.total}${t.course ? ' · ' + esc(t.course) : ''}</span>
+      ${outside ? '<span class="out-badge">Di luar jam rutin</span>' : ''}</div>
+      <button class="check ${b.done ? 'on' : ''} ${pop}" data-act="toggle-done" data-id="${b.id}" aria-label="Tandai selesai">${ICON.check}</button></div>
       ${!b.done ? `<div class="brow"><button class="btn sm org" data-act="start-block" data-id="${b.id}">Mulai</button><button class="btn sm ghost" data-act="postpone" data-id="${b.id}">Tunda</button></div>` : ''}</div>`;
   }
 
@@ -154,17 +248,33 @@
   function weekStart(ts) { const wd = (new Date(ts).getDay() + 6) % 7; return E.addDays(E.dayStart(ts), -wd); }
   const calMode = () => (S.settings.calMode === 'full' ? 'full' : 'simple');
 
-  /* rentang jam yang ditampilkan: cukup 08:00–21:00, melebar bila ada blok di luar itu */
-  function calRange(day) {
-    const wd = new Date(day).getDay();
-    let lo = 8 * 60, hi = 21 * 60;
-    S.blocks.filter((b) => E.dayStart(b.start) === day).forEach((b) => { lo = Math.min(lo, minOfDay(b.start)); hi = Math.max(hi, minOfDay(b.start) + b.dur); });
-    S.fixed.filter((f) => f.days.includes(wd)).forEach((f) => { lo = Math.min(lo, E.toMin(f.start)); hi = Math.max(hi, E.toMin(f.end)); });
-    const dMin = parseInt(S.settings.dayStart, 10), dMax = parseInt(S.settings.dayEnd, 10);
-    return { hs: Math.max(dMin, Math.floor(lo / 60)), he: Math.min(dMax, Math.ceil(hi / 60)) };
+  /* rentang jam penuh 24 jam (00:00–24:00 = 48 slot 30 menit) */
+  function calRange() {
+    return { hs: 0, he: 24 };
   }
 
   const calView = () => (S.settings.calView === 'grid' ? 'grid' : 'list');
+
+  function emptyBlocksCardHtml() {
+    return `<div class="empty-blocks">
+      <div><b>Belum ada blok belajar di hari ini</b><p>Blok adalah potongan belajar 30 menit dari tugasmu agar lebih ringan dikerjakan.</p></div>
+      <button class="btn sm org nowrap" data-act="add">+ Tambah Tugas</button>
+    </div>`;
+  }
+
+  function rescuePanelHtml() {
+    const bank = unscheduledBank();
+    if (!bank.length) return '';
+    const totalBlks = bank.reduce((s, x) => s + x.blocks.length, 0);
+    return `<div class="rescue-panel">
+      <div class="row" style="margin-bottom:4px"><b>Perlu Dijadwalkan</b><span class="sp"></span><span class="chip waspada">${totalBlks} blok</span></div>
+      <p class="muted small" style="margin:0 0 8px">Slot sebelum tenggat penuh atau terlalu mepet. Pasang ke slot kosong terdekat:</p>
+      ${bank.map((it) => `<div class="rescue-row">
+        <div class="bmid"><b>${esc(it.task.name)}</b><span>${it.blocks.length} blok × ${it.blocks[0]} menit (${fmtDur(it.missing)})</span></div>
+        <button class="btn sm org nowrap" data-act="rescue-place" data-id="${it.task.id}" data-dur="${it.blocks[0]}">Pasang ke Slot Kosong</button>
+      </div>`).join('')}
+    </div>`;
+  }
 
   /* bagian atas kalender (dipakai kedua tampilan): judul, tanggal, pilihan tampilan */
   function calHead(dayBlocks, today) {
@@ -176,9 +286,10 @@
     const total = dayBlocks.reduce((s, b) => s + b.dur, 0), v = calView();
     return header('Kalender', weekdayDate(UI.calDay)) +
       `<div class="calbar"><button class="arrow" data-act="week" data-d="-7" aria-label="Minggu lalu">‹</button><div class="strip">${strip}</div><button class="arrow" data-act="week" data-d="7" aria-label="Minggu depan">›</button></div>
-      <div class="row" style="margin:2px 2px 10px"><div class="seg"><button class="${v === 'list' ? 'on' : ''}" data-act="calview" data-v="list">Daftar</button><button class="${v === 'grid' ? 'on' : ''}" data-act="calview" data-v="grid">Jam</button></div><span class="sp"></span>
-        ${UI.calDay !== today ? '<button class="btn sm ghost" data-act="today">Hari ini</button>' : ''}<button class="btn sm ghost" data-act="calmenu" aria-label="Pilihan kalender">Pilihan ⋯</button></div>
-      <div class="muted" style="font-size:13px;margin:0 4px 10px">${dayBlocks.length ? dayBlocks.length + ' blok · ' + fmtDur(total) : 'Belum ada blok'}</div>`;
+      <div class="cal-actions"><div class="seg"><button class="${v === 'list' ? 'on' : ''}" data-act="calview" data-v="list">Daftar</button><button class="${v === 'grid' ? 'on' : ''}" data-act="calview" data-v="grid">Jam</button></div><span class="sp"></span>
+        ${UI.calDay !== today ? '<button class="btn sm ghost nowrap" data-act="today">Hari ini</button>' : ''}<button class="btn sm ghost nowrap" data-act="calmenu" aria-label="Opsi kalender">Opsi</button></div>`
+      + (dayBlocks.length ? `<div class="muted" style="font-size:13px;margin:0 4px 8px">${dayBlocks.length} blok · ${fmtDur(total)}</div>` : emptyBlocksCardHtml())
+      + rescuePanelHtml();
   }
   const coachHtml = (key, text) => S.ui[key] ? '' : `<div class="coach"><b>Cara memindahkan blok</b><p>${text}</p><button class="btn sm org" data-act="coach-ok" data-k="${key}">Mengerti</button></div>`;
 
@@ -197,114 +308,223 @@
       if (it.s - cursor >= 30 * MIN && cursor < hi) html += `<div class="gap">Kosong · ${fmtDur(Math.min(it.s, hi) - cursor > 0 ? (Math.min(it.s, hi) - cursor) / MIN : 0)}</div>`;
       if (it.kind === 'blk') {
         const b = it.b, t = getTask(b.taskId) || { name: '?', course: '' };
+        const seq = blockSeqInfo(b), outside = isOutsideRoutine(b), pop = UI.justDoneId === b.id ? 'pop' : '';
         html += `<div class="li ${b.done ? 'done' : ''}" data-act="open-block" data-id="${b.id}"><div class="tm"><b>${fmtT(b.start)}</b><span>${fmtT(it.e)}</span></div>
-          <div class="lc"><i class="dotc" style="background:${colorOf(b.taskId)}"></i><div class="bmid"><b>${esc(t.name)}</b><span>${fmtDur(b.dur)} · ${esc(t.course)}${b.locked ? ' · terkunci' : ''}</span></div>
-          <button class="check ${b.done ? 'on' : ''}" data-act="toggle-done" data-id="${b.id}" aria-label="Tandai selesai">${ICON.check}</button></div></div>`;
+          <div class="lc"><i class="dotc" style="background:${colorOf(b.taskId)}"></i><div class="bmid"><b>${esc(t.name)}</b><span>Blok ${seq.idx}/${seq.total} · ${fmtDur(b.dur)}${t.course ? ' · ' + esc(t.course) : ''}${b.locked ? ' · terkunci' : ''}</span>${outside ? '<span class="out-badge">Di luar jam rutin</span>' : ''}</div>
+          <button class="check ${b.done ? 'on' : ''} ${pop}" data-act="toggle-done" data-id="${b.id}" aria-label="Tandai selesai">${ICON.check}</button></div></div>`;
       } else {
         const soft = it.f.type !== 'kuliah' && mode === 'simple';
-        html += `<div class="li fixed ${soft ? 'soft' : ''}"><div class="tm"><b>${it.f.start}</b><span>${it.f.end}</span></div><div class="lc"><div class="bmid"><b>${esc(it.f.name)}</b><span>${it.f.type === 'kuliah' ? 'Kuliah' : 'Rutinitas'}</span></div></div></div>`;
+        html += `<div class="li fixed ${soft ? 'soft' : ''}"><div class="tm"><b>${esc(it.f.start)}</b><span>${esc(it.f.end)}</span></div><div class="lc"><div class="bmid"><b>${esc(it.f.name)}</b><span>${it.f.type === 'kuliah' ? 'Kuliah' : 'Rutinitas'}</span></div></div></div>`;
       }
       cursor = Math.max(cursor, it.e);
     });
-    if (!items.length) html = '<div class="card empty">Tidak ada kegiatan di hari ini.</div>';
+    if (!items.length) html = '<div class="muted small" style="text-align:center;padding:12px 0">Tidak ada kuliah atau rutinitas terjadwal di hari ini.</div>';
     return calHead(dayBlocks, today)
       + coachHtml('coachList', 'Ketuk sebuah blok untuk memindahkannya ke tempat kosong, menunda, atau menandainya selesai. Ingin menggeser dengan jari? Pilih tampilan <b>Jam</b>.')
       + `<div class="list">${html}</div>`;
   }
 
-  /* ---------- tampilan Jam (pilihan): grid yang bisa digeser ---------- */
+  /* ---------- tampilan Jam (pilihan): timeline 24 jam (48 slot 30 menit) ---------- */
   function viewCalGrid() {
     const today = E.dayStart(now()), mode = calMode();
     const { hs, he } = calRange(UI.calDay);
     const height = (he - hs) * 4 * PX15;
     let grid = '';
-    for (let h = hs; h <= he; h++) grid += `<div class="hr" style="top:${(h - hs) * 4 * PX15}px"><span>${pad(h)}:00</span></div>`;
+    for (let h = hs; h <= he; h++) {
+      grid += `<div class="hr" style="top:${(h - hs) * 4 * PX15}px"><span>${pad(h)}:00</span></div>`;
+      if (h < he) grid += `<div class="hr half" style="top:${((h - hs) * 4 + 2) * PX15}px"></div>`;
+    }
     const wd = new Date(UI.calDay).getDay();
     S.fixed.filter((f) => f.days.includes(wd)).forEach((f) => {
       const s = E.toMin(f.start), e = E.toMin(f.end), soft = mode === 'simple' && f.type !== 'kuliah';
-      grid += `<div class="fx ${soft ? 'soft' : ''}" style="top:${(s - hs * 60) / 15 * PX15}px;height:${Math.max(18, (e - s) / 15 * PX15 - 2)}px"><b>${esc(f.name)}</b>${soft ? '' : ' ' + f.start + '–' + f.end}</div>`;
+      grid += `<div class="fx ${soft ? 'soft' : ''}" style="top:${(s - hs * 60) / 15 * PX15}px;height:${Math.max(18, (e - s) / 15 * PX15 - 2)}px"><b>${esc(f.name)}</b>${soft ? '' : ' ' + esc(f.start) + '–' + esc(f.end)}</div>`;
     });
     const dayBlocks = S.blocks.filter((b) => E.dayStart(b.start) === UI.calDay);
     dayBlocks.forEach((b) => {
       const t = getTask(b.taskId) || { name: '?' };
-      const top = (minOfDay(b.start) - hs * 60) / 15 * PX15, small = b.dur <= 30;
-      grid += `<div class="blk ${b.done ? 'done' : ''} ${small ? 'one' : ''}" data-block="${b.id}" style="top:${top}px;height:${Math.max(24, b.dur / 15 * PX15 - 2)}px;background:${colorOf(b.taskId)}">
-        <b>${esc(t.name)}</b>${b.dur > 15 ? `<span>${small ? fmtT(b.start) : range(b)}</span>` : ''}${b.locked ? `<span class="lk ic sm">${ICON.lock}</span>` : ''}</div>`;
+      const seq = blockSeqInfo(b);
+      const outside = isOutsideRoutine(b);
+      const minStart = Math.max(0, Math.min(23 * 60 + 30, minOfDay(b.start)));
+      const top = (minStart - hs * 60) / 15 * PX15;
+      const hPx = Math.max(28, b.dur / 15 * PX15 - 2);
+      const compact = b.dur <= 20;
+      grid += `<div class="blk ${b.done ? 'done' : ''} ${compact ? 'one' : ''}" data-block="${b.id}" style="top:${top}px;height:${hPx}px;background:${colorOf(b.taskId)}">
+        <span class="drag-handle" aria-label="Geser blok">⋮⋮</span>
+        <div class="blk-body">
+          <div class="blk-top"><b>${esc(t.name)}</b><span class="blk-seq">Blok ${seq.idx}/${seq.total}</span></div>
+          ${compact ? '' : `<div class="blk-meta"><span>${range(b)}</span>${outside ? '<span class="blk-badge">Di luar jam rutin</span>' : ''}</div>`}
+        </div>
+        ${b.locked ? `<span class="lk ic sm">${ICON.lock}</span>` : ''}</div>`;
     });
     if (UI.calDay === today) {
       const m = minOfDay(now());
       if (m >= hs * 60 && m <= he * 60) grid += `<div class="nowline" style="top:${(m - hs * 60) / 15 * PX15}px"></div>`;
     }
-    return calHead(dayBlocks, today)
-      + coachHtml('coachGrid', 'Geser blok ke jam yang kamu mau. Kalau tempatnya penuh, blok otomatis pindah ke ruang kosong terdekat. Ketuk blok untuk pilihan lain.')
-      + `<div class="grid" id="grid" data-hs="${hs}" data-he="${he}" style="height:${height + 24}px">${grid}</div>`;
+    const head = `<div class="cal-sticky-head">${calHead(dayBlocks, today)}${coachHtml('coachGrid', 'Seret pegangan ⋮⋮ (atau tekan tahan balok di HP) untuk memindah jam. Jika slot terisi, balok otomatis menempel ke slot kosong terdekat.')}</div>`;
+    return `<div class="cal-shell">${head}<div class="timeline-scroll" id="timelineScroll"><div class="grid" id="grid" data-hs="${hs}" data-he="${he}" style="height:${height + 16}px">${grid}</div></div></div>`;
   }
   function afterCal() {
-    const v = document.getElementById('view'), grid = document.getElementById('grid');
+    const v = document.getElementById('view'), ts = document.getElementById('timelineScroll'), grid = document.getElementById('grid');
     if (UI.calScrolled !== UI.calDay) {
-      if (grid) {
+      if (ts && grid) {
         const hs = Number(grid.dataset.hs);
-        const target = UI.calDay === E.dayStart(now()) ? Math.max(0, (minOfDay(now()) - hs * 60 - 60) / 15 * PX15) : 0;
-        v.scrollTop = grid.getBoundingClientRect().top - v.getBoundingClientRect().top + v.scrollTop - 130 + target;
-      } else v.scrollTop = 0;
+        let targetMin;
+        if (UI.scrollToMin != null) {
+          targetMin = Math.max(0, UI.scrollToMin - 60);
+          UI.scrollToMin = null;
+        } else if (UI.calDay === E.dayStart(now())) {
+          targetMin = Math.max(0, minOfDay(now()) - 60);
+        } else if (S.settings.studyWindows && S.settings.studyWindows[0]) {
+          targetMin = Math.max(0, E.toMin(S.settings.studyWindows[0].start) - 60);
+        } else {
+          targetMin = 7 * 60;
+        }
+        ts.scrollTop = Math.max(0, (targetMin - hs * 60) / 15 * PX15);
+      } else {
+        v.scrollTop = 0;
+      }
       UI.calScrolled = UI.calDay;
     }
     document.querySelectorAll('.blk').forEach(attachDrag);
   }
 
-  /* geser blok: bergerak bebas, dengan bayangan slot kosong terdekat sebagai tujuan.
-   * Tidak pernah menabrak: kalau tempat yang dituju penuh, blok mendarat di ruang kosong terdekat. */
+  /* geser blok: pakai transform GPU (60fps), clamping ketat 00:00–23:30, dan auto-snap 30 menit saat bentrok */
   function attachDrag(el) {
-    const id = el.dataset.block, grid = document.getElementById('grid'), scroller = document.getElementById('view');
+    const id = el.dataset.block, grid = document.getElementById('grid'), scroller = document.getElementById('timelineScroll') || document.getElementById('view');
     const hs = Number(grid.dataset.hs), he = Number(grid.dataset.he);
-    let down = false, dragging = false, sx = 0, sy = 0, sTop = 0, top0 = 0, target = null, over = null, ghost = null, pid = null;
-    const tip = document.createElement('div'); tip.className = 'tip'; tip.style.display = 'none'; document.body.appendChild(tip);
+    let down = false, dragging = false, sx = 0, sy = 0, sTop = 0, top0 = 0, target = null, over = null, ghost = null, tip = null, pid = null, holdTimer = null, snappedConflict = false;
+    const cleanup = () => {
+      clearTimeout(holdTimer); holdTimer = null;
+      if (tip) { tip.remove(); tip = null; }
+      if (ghost) { ghost.remove(); ghost = null; }
+      el.classList.remove('dragging');
+      el.style.transform = '';
+      el.style.transition = '';
+      document.querySelectorAll('.daychip.drop').forEach((c) => c.classList.remove('drop'));
+    };
     const begin = () => {
-      dragging = true; try { el.setPointerCapture(pid); } catch (e) { /* abaikan */ }
-      el.classList.add('dragging'); tip.style.display = 'block';
+      if (dragging) return;
+      dragging = true;
+      activeDragAbort = () => { down = false; dragging = false; cleanup(); };
+      try { el.setPointerCapture(pid); } catch (e) { /* abaikan */ }
+      el.classList.add('dragging');
+      el.style.transform = 'translate3d(0,0,0) scale(1.03)';
+      tip = document.createElement('div'); tip.className = 'tip'; document.body.appendChild(tip);
       ghost = document.createElement('div'); ghost.className = 'slotghost'; ghost.style.height = el.style.height; grid.appendChild(ghost);
     };
-    const cleanup = () => { tip.remove(); if (ghost) ghost.remove(); document.querySelectorAll('.daychip.drop').forEach((c) => c.classList.remove('drop')); };
-    el.addEventListener('pointerdown', (e) => { down = true; dragging = false; pid = e.pointerId; sx = e.clientX; sy = e.clientY; sTop = scroller.scrollTop; top0 = parseFloat(el.style.top); target = null; over = null; });
-    el.addEventListener('pointermove', (e) => {
-      if (!down) return;
-      if (!dragging) { if (Math.hypot(e.clientX - sx, e.clientY - sy) > 6) begin(); if (!dragging) return; }
-      e.preventDefault();
+    const updatePos = (clientX, clientY) => {
       const vr = scroller.getBoundingClientRect();
-      if (e.clientY < vr.top + 90) scroller.scrollTop -= 12; else if (e.clientY > vr.bottom - 90) scroller.scrollTop += 12;
-      const maxTop = (he - hs) * 4 * PX15 - el.offsetHeight;
-      const rawTop = Math.min(maxTop, Math.max(0, top0 + (e.clientY - sy) + (scroller.scrollTop - sTop)));
-      el.style.top = rawTop + 'px';
-      const wantMin = hs * 60 + rawTop / PX15 * 15;
-      const under = document.elementFromPoint(e.clientX, e.clientY), chip = under && under.closest ? under.closest('.daychip') : null;
+      if (clientY < vr.top + 60) scroller.scrollTop -= 12; else if (clientY > vr.bottom - 60) scroller.scrollTop += 12;
+      const b = getBlock(id), t = b && getTask(b.taskId);
+      const durMin = b ? b.dur : 30;
+      const maxSlotMin = Math.min(23 * 60 + 30, 24 * 60 - durMin);
+      const maxTop = Math.max(0, (maxSlotMin - hs * 60) / 15 * PX15);
+      const rawTop = Math.max(0, Math.min(maxTop, top0 + (clientY - sy) + (scroller.scrollTop - sTop)));
+      el.style.transform = 'translate3d(0,' + (rawTop - top0) + 'px,0) scale(1.03)';
+      const wantMin = Math.min(maxSlotMin, Math.max(0, hs * 60 + rawTop / PX15 * 15));
+      const under = document.elementFromPoint(clientX, clientY), chip = under && under.closest ? under.closest('.daychip') : null;
       document.querySelectorAll('.daychip.drop').forEach((c) => c.classList.remove('drop'));
       over = chip ? Number(chip.dataset.date) : null;
       if (chip && over !== UI.calDay) chip.classList.add('drop'); else over = null;
-      const day = over || UI.calDay, b = getBlock(id), t = b && getTask(b.taskId);
-      target = b ? E.findSlot(day, b.dur, wantMin, S, now(), id, t ? t.deadline : undefined) : null;
+      const day = over || UI.calDay;
+      const minBound = day === E.dayStart(now()) ? now() : 0;
+      const limitTs = (t && t.deadline > now()) ? t.deadline : undefined;
+      target = b ? E.findSlot(day, b.dur, wantMin, S, minBound, id, limitTs) : null;
+      if (!target && b && limitTs) target = E.findSlot(day, b.dur, wantMin, S, minBound, id, undefined);
+      const wantSnapTs = E.atMin(day, Math.min(maxSlotMin, Math.round(wantMin / 30) * 30));
+      snappedConflict = !!(b && target && E.conflict(wantSnapTs, b.dur, S, id) && target !== wantSnapTs);
       if (target) {
-        if (day === UI.calDay) { ghost.style.display = 'block'; ghost.className = 'slotghost'; ghost.style.top = ((minOfDay(target) - hs * 60) / 15 * PX15) + 'px'; } else ghost.style.display = 'none';
+        if (day === UI.calDay) {
+          const gTop = Math.max(0, Math.min(maxTop, (minOfDay(target) - hs * 60) / 15 * PX15));
+          ghost.style.display = 'block'; ghost.className = 'slotghost'; ghost.style.top = gTop + 'px';
+        } else ghost.style.display = 'none';
         tip.className = 'tip'; tip.textContent = (day === UI.calDay ? '' : E.fmtDayShort(target) + ' · ') + fmtT(target);
-      } else { ghost.style.display = 'block'; ghost.className = 'slotghost bad'; ghost.style.top = el.style.top; tip.className = 'tip bad'; tip.textContent = 'Tidak ada ruang kosong'; }
-      tip.style.left = (e.clientX + 14) + 'px'; tip.style.top = (e.clientY - 38) + 'px';
+      } else {
+        ghost.style.display = 'block'; ghost.className = 'slotghost bad'; ghost.style.top = rawTop + 'px';
+        tip.className = 'tip bad'; tip.textContent = 'Tidak ada ruang kosong';
+      }
+      const tipX = Math.min(window.innerWidth - 135, Math.max(8, clientX + 14));
+      const tipY = Math.max(8, clientY - 40);
+      tip.style.left = tipX + 'px'; tip.style.top = tipY + 'px';
+    };
+    el.addEventListener('pointerdown', (e) => {
+      if (e.button && e.button !== 0) return;
+      down = true; dragging = false; pid = e.pointerId; sx = e.clientX; sy = e.clientY;
+      sTop = scroller.scrollTop; top0 = parseFloat(el.style.top) || 0; target = null; over = null; snappedConflict = false;
+      const onHandle = !!e.target.closest('.drag-handle');
+      if (e.pointerType === 'touch' && !onHandle) {
+        clearTimeout(holdTimer);
+        holdTimer = setTimeout(() => { if (down && !dragging) { begin(); updatePos(sx, sy); } }, 180);
+      }
+    });
+    el.addEventListener('pointermove', (e) => {
+      if (!down) return;
+      if (!dragging) {
+        const dist = Math.hypot(e.clientX - sx, e.clientY - sy);
+        const onHandle = !!e.target.closest('.drag-handle');
+        if (e.pointerType === 'touch' && !onHandle) {
+          if (dist > 8) { down = false; clearTimeout(holdTimer); }
+          return;
+        }
+        if (dist > 5) begin();
+        if (!dragging) return;
+      }
+      e.preventDefault();
+      updatePos(e.clientX, e.clientY);
     });
     const finish = (e, cancel) => {
-      if (!down) return; down = false;
-      const was = dragging, tgt = target, sameDay = !over; dragging = false; cleanup(); el.classList.remove('dragging');
-      if (cancel) { if (was) render(); return; }
-      if (!was) { if (Math.hypot(e.clientX - sx, e.clientY - sy) < 8) openBlockSheet(id); return; }
-      if (!tgt) { toast('Tidak ada ruang kosong di sana. Coba tempat lain.'); render(); return; }
-      if (sameDay) { el.style.transition = 'top .14s ease-out'; el.style.top = ((minOfDay(tgt) - hs * 60) / 15 * PX15) + 'px'; setTimeout(() => moveBlock(id, tgt), 150); } else moveBlock(id, tgt);
+      clearTimeout(holdTimer); holdTimer = null;
+      if (!down) return;
+      down = false;
+      const was = dragging, tgt = target, sameDay = !over, conflictSnap = snappedConflict;
+      dragging = false; activeDragAbort = null;
+      if (tip) { tip.remove(); tip = null; }
+      if (ghost) { ghost.remove(); ghost = null; }
+      document.querySelectorAll('.daychip.drop').forEach((c) => c.classList.remove('drop'));
+      el.classList.remove('dragging');
+      if (cancel) { cleanup(); if (was) render(); return; }
+      if (!was) { cleanup(); if (Math.hypot(e.clientX - sx, e.clientY - sy) < 8) openBlockSheet(id); return; }
+      if (!tgt) { cleanup(); toast('Tidak ada ruang kosong di sana. Coba tempat lain.'); render(); return; }
+      if (sameDay) {
+        const b = getBlock(id), durMin = b ? b.dur : 30;
+        const maxSlotMin = Math.min(23 * 60 + 30, 24 * 60 - durMin);
+        const maxTop = Math.max(0, (maxSlotMin - hs * 60) / 15 * PX15);
+        const snapTop = Math.max(0, Math.min(maxTop, (minOfDay(tgt) - hs * 60) / 15 * PX15));
+        el.style.transition = 'transform .14s ease-out';
+        el.style.transform = 'translate3d(0,' + (snapTop - top0) + 'px,0)';
+        setTimeout(() => { cleanup(); moveBlock(id, tgt, 'geser', conflictSnap); }, 150);
+      } else {
+        cleanup();
+        moveBlock(id, tgt, 'geser', conflictSnap);
+      }
     };
     el.addEventListener('pointerup', (e) => finish(e, false));
     el.addEventListener('pointercancel', (e) => finish(e, true));
   }
 
-  function moveBlock(id, newStart, how) {
+  function moveBlock(id, newStart, how, snappedFromConflict) {
     const b = getBlock(id); if (!b) return;
     if (newStart === b.start) { render(); return; }
-    if (E.conflict(newStart, b.dur, S, id)) { toast('Tempat itu baru saja terisi. Coba lagi.'); render(); return; }
-    act('Blok dipindah ke ' + slotLabel(newStart), () => { b.start = newStart; b.locked = true; b.moved = true; log('move_block', { id, via: how || 'geser' }); });
+    let finalStart = newStart;
+    let autoSnapped = !!snappedFromConflict;
+    if (E.conflict(finalStart, b.dur, S, id)) {
+      const day = E.dayStart(finalStart), t = getTask(b.taskId);
+      const minBound = day === E.dayStart(now()) ? now() : 0;
+      const limitTs = (t && t.deadline > now()) ? t.deadline : undefined;
+      const alt = E.findSlot(day, b.dur, minOfDay(finalStart), S, minBound, id, limitTs)
+        || E.findSlot(day, b.dur, minOfDay(finalStart), S, minBound, id, undefined);
+      if (!alt) { toast('Slot penuh — tidak ada ruang kosong terdekat.'); render(); return; }
+      finalStart = alt;
+      autoSnapped = true;
+    }
+    const msg = autoSnapped
+      ? 'Slot terisi — digeser otomatis ke ' + slotLabel(finalStart)
+      : 'Blok dipindah ke ' + slotLabel(finalStart);
+    act(msg, () => {
+      b.start = finalStart; b.locked = true; b.moved = true;
+      b.outsideRoutine = !E.isInStudyWindow(finalStart, b.dur, S.settings);
+      log('move_block', { id, via: how || 'geser', autoSnap: autoSnapped });
+    });
   }
   function slotLabel(ts) {
     const d = E.dayStart(ts), t0 = E.dayStart(now());
@@ -333,9 +553,9 @@
       return `<div class="tcard" data-act="open-task" data-id="${t.id}"><div class="row"><div class="bico" style="background:${colorOf(t.id)};width:38px;height:38px;border-radius:13px">${esc(initials(t.name))}</div>
         <div class="bmid"><b>${esc(t.name)}</b><span>${esc(t.course)} · tenggat ${E.fmtDayShort(t.deadline)} ${fmtT(t.deadline)}</span></div>
         <span class="chip ${E.isTaskDone(t, S.blocks) ? 'ringan' : bd.level}">${E.isTaskDone(t, S.blocks) ? 'Selesai' : E.LEVEL_LABEL[bd.level]}</span></div>
-        <div class="bar"><i style="width:${pct}%"></i></div><div class="muted" style="font-size:12px">${fmtDur(dn)} dari ${fmtDur(t.durationMin)}${t.planB ? ' · Plan B aktif' : ''}</div></div>`;
-    }).join('') : '<div class="card empty">Belum ada tugas.<br>Ketuk tombol oranye + untuk menambahkan.</div>';
-    return `<header class="top"><div style="width:48px"></div><div class="top-title">Tugas<small>${ts.length} aktif</small></div><button class="icon-btn" data-act="add" aria-label="Tambah">${ICON.plus}</button></header>` + cards;
+        <div class="bar"><i style="transform:scaleX(${pct / 100})"></i></div><div class="muted" style="font-size:12px">${fmtDur(dn)} dari ${fmtDur(t.durationMin)}${t.planB ? ' · Plan B aktif' : ''}</div></div>`;
+    }).join('') : '<div class="card empty">Belum ada tugas.<br><button class="btn sm org" data-act="add" style="margin-top:10px">+ Tambah Tugas</button></div>';
+    return `<header class="top"><button class="icon-btn" data-act="nav-back" aria-label="Kembali">${ICON.back}</button><div class="top-title">Tugas<small>${ts.length} aktif</small></div><button class="icon-btn" data-act="add" aria-label="Tambah">${ICON.plus}</button></header>` + cards;
   }
 
   /* ---------- pengaturan ---------- */
@@ -352,13 +572,13 @@
   }
   function viewSettings() {
     const s = S.settings;
-    const fixedList = S.fixed.length ? S.fixed.map((f) => `<div class="list-line"><span><b>${esc(f.name)}</b><br><span class="muted">${f.days.slice().sort().map((d) => DAYNAMES[d]).join(', ')} · ${f.start}–${f.end} · ${f.type === 'kuliah' ? 'Kuliah' : 'Rutinitas'}</span></span><button class="btn sm ghost" data-act="del-fixed" data-id="${f.id}">Hapus</button></div>`).join('') : '<div class="muted" style="font-size:13px">Belum ada jadwal tetap.</div>';
-    const win = s.studyWindows.map((w, i) => `<div class="list-line"><span>${w.start}–${w.end}</span><button class="btn sm ghost" data-act="del-win" data-i="${i}">Hapus</button></div>`).join('') || '<div class="muted" style="font-size:13px">Belum ada.</div>';
+    const fixedList = S.fixed.length ? S.fixed.map((f) => `<div class="list-line"><span><b>${esc(f.name)}</b><br><span class="muted">${f.days.slice().sort().map((d) => DAYNAMES[d]).join(', ')} · ${esc(f.start)}–${esc(f.end)} · ${f.type === 'kuliah' ? 'Kuliah' : 'Rutinitas'}</span></span><button class="btn sm ghost" data-act="del-fixed" data-id="${f.id}">Hapus</button></div>`).join('') : '<div class="muted" style="font-size:13px">Belum ada jadwal tetap.</div>';
+    const win = s.studyWindows.map((w, i) => `<div class="win-card" data-act="edit-win" data-i="${i}" role="button" tabindex="0"><div><b>${esc(w.start)} – ${esc(w.end)}</b><small class="muted">Ketuk kartu untuk ubah jam belajar</small></div><button class="btn sm ghost" data-act="del-win" data-i="${i}">Hapus</button></div>`).join('') || '<div class="muted" style="font-size:13px">Belum ada. Mesin memakai jam kosong sebelum tenggat.</div>';
     const chip = (key, val, label) => `<span class="chip ${s[key] === val ? 'on' : ''}" data-act="set" data-key="${key}" data-val="${val}">${label}</span>`;
-    return `<header class="top"><div style="width:48px"></div><div class="top-title">Pengaturan<small>Ritme · demo prototipe</small></div><div style="width:48px"></div></header>
+    return `<header class="top"><button class="icon-btn" data-act="nav-back" aria-label="Kembali">${ICON.back}</button><div class="top-title">Pengaturan<small>Ritme · demo prototipe</small></div><div style="width:46px"></div></header>
       <div class="card"><b>Jadwal tetap</b><div class="muted" style="font-size:12.5px;margin:2px 0 8px">Kuliah dan rutinitas harian. Mesin tidak menaruh blok belajar di sini.</div>${fixedList}
         <button class="btn org block" data-act="add-fixed" style="margin-top:12px">+ Tambah jadwal tetap</button></div>
-      <div class="card"><b>Jam belajar rutin</b><div class="muted" style="font-size:12.5px;margin:2px 0 8px">Mesin memprioritaskan jam ini.</div>${win}
+      <div class="card"><b>Jam belajar rutin</b><div class="muted" style="font-size:12.5px;margin:2px 0 8px">Mesin memprioritaskan jam ini. Ketuk kartu jam untuk mengubah.</div>${win}
         <button class="btn ghost block" data-act="add-win" style="margin-top:10px">+ Tambah jam belajar</button></div>
       <div class="card"><b>Aturan penjadwalan</b>
         <label class="muted" style="font-size:12.5px;display:block;margin:12px 0 6px">Ukuran blok bawaan</label><div class="chips">${[15, 30, 45, 60].map((m) => chip('blockMin', m, m + ' menit')).join('')}</div>
@@ -383,15 +603,27 @@
   }
 
   /* ================= sheet ================= */
+  let wasSheetOpen = false;
   function openSheet(html, opts) { UI.sheet = { html, ...(opts || {}) }; renderSheet(); }
-  function closeSheet() { UI.sheet = null; UI.reflect = null; clearInterval(UI.timer); renderSheet(); }
+  function closeSheet(fromPop) {
+    UI.sheet = null; UI.reflect = null; clearInterval(UI.timer);
+    renderSheet();
+    if (!fromPop && history.state && history.state.ritme === 'sheet') {
+      try { skipNextPop++; history.back(); } catch (e) { skipNextPop = Math.max(0, skipNextPop - 1); }
+    }
+  }
   function renderSheet() {
     const w = document.getElementById('sheetWrap');
-    if (!UI.sheet) { w.innerHTML = ''; w.removeAttribute('data-re'); return; }
+    if (!UI.sheet) { wasSheetOpen = false; w.innerHTML = ''; w.removeAttribute('data-re'); return; }
+    if (!wasSheetOpen) {
+      wasSheetOpen = true;
+      if (!history.state || history.state.ritme !== 'sheet') pushNavHistory('sheet');
+    }
     const html = typeof UI.sheet.html === 'function' ? UI.sheet.html() : UI.sheet.html;
     const old = w.querySelector('.sheet'), sc = old ? old.scrollTop : 0;
     if (old) w.setAttribute('data-re', ''); else w.removeAttribute('data-re');
-    w.innerHTML = `<div class="backdrop" data-act="close"></div><div class="sheet" role="dialog" aria-modal="true">${html}</div>`;
+    const backBar = `<div class="sheet-bar"><button class="back-btn" data-act="back" aria-label="Kembali">${ICON.back}<span>Kembali</span></button></div>`;
+    w.innerHTML = `<div class="backdrop" data-act="close"></div><div class="sheet" role="dialog" aria-modal="true">${backBar}${html}</div>`;
     if (sc) w.querySelector('.sheet').scrollTop = sc;
   }
   const impactHtml = (t) => {
@@ -406,9 +638,12 @@
     UI.sheet = { html: () => {
       const b = getBlock(id); if (!b) return '<p>Blok tidak ditemukan.</p>';
       const t = getTask(b.taskId) || { name: '?', course: '' };
+      const seq = blockSeqInfo(b);
+      const outside = isOutsideRoutine(b);
       const next = S.blocks.find((x) => x.taskId === b.taskId && x.start === b.start + b.dur * MIN && !x.done);
       const sug = moveSuggestions(b);
-      return `<h3>${esc(t.name)}</h3><div class="sub">${esc(t.course)} · ${weekdayDate(b.start)} · ${range(b)} (${fmtDur(b.dur)})${b.locked ? ' · terkunci' : ''}</div>
+      return `<h3>${esc(t.name)}</h3><div class="sub">${esc(t.course)} · Blok ${seq.idx}/${seq.total} · ${weekdayDate(b.start)} · ${range(b)} (${fmtDur(b.dur)})${b.locked ? ' · terkunci' : ''}</div>
+        ${outside ? '<div style="margin:-6px 0 12px"><span class="out-badge">Di luar jam rutin</span></div>' : ''}
         <div class="actions" style="margin-top:0"><button class="btn org" data-act="start-block" data-id="${id}">Mulai sesi</button><button class="btn ${b.done ? 'ghost' : ''}" data-act="toggle-done" data-id="${id}">${b.done ? 'Batal selesai' : 'Tandai selesai'}</button></div>
         <button class="btn ghost block" data-act="postpone" data-id="${id}" style="margin-top:8px">Tunda</button>
         <label>Pindahkan ke…</label>
@@ -512,13 +747,14 @@
     const chips = (g, arr, cur, fmt) => `<div class="chips">${arr.map((v) => `<span class="chip ${cur === v ? 'on' : ''}" data-act="chip" data-g="${g}" data-v="${v}">${fmt ? fmt(v) : v}</span>`).join('')}</div>`;
     const courses = [...new Set(S.tasks.map((t) => t.course).filter(Boolean))];
     return `<h3>${UI.editId ? 'Ubah tugas' : 'Tambah tugas'}</h3><div class="sub">Isi tiga kolom utama. Mesin menyusun jadwalnya, lalu kamu bebas menggesernya.</div>
-      ${UI.editId ? '' : `<label for="f-quick">Tulis cepat (opsional)</label><div class="row" style="gap:8px"><input type="text" id="f-quick" value="${esc(d.quick || '')}" placeholder="mis. Laporan BD besok 20:00 2 jam (Basis Data)" autocomplete="off"><button class="btn sm org" data-act="quick-fill" style="flex:none">Isi</button></div>`}
-      <label for="f-name">Nama tugas</label><input type="text" id="f-name" value="${esc(d.name)}" placeholder="mis. Laporan Praktikum 3" autocomplete="off">
-      <label for="f-course">Mata kuliah</label><input type="text" id="f-course" list="courses" value="${esc(d.course)}" placeholder="mis. Basis Data" autocomplete="off"><datalist id="courses">${courses.map((c) => `<option value="${esc(c)}">`).join('')}</datalist>
+      ${UI.editId ? '' : `<label for="f-quick">Tulis cepat (opsional)</label><div class="row" style="gap:8px"><input type="text" id="f-quick" maxlength="160" value="${esc(d.quick || '')}" placeholder="mis. Laporan BD besok 20:00 2 jam (Basis Data)" autocomplete="off"><button class="btn sm org" data-act="quick-fill" style="flex:none">Isi</button></div>`}
+      <label for="f-name">Nama tugas</label><input type="text" id="f-name" maxlength="120" value="${esc(d.name)}" placeholder="mis. Laporan Praktikum 3" autocomplete="off">
+      <label for="f-course">Mata kuliah</label><input type="text" id="f-course" maxlength="120" list="courses" value="${esc(d.course)}" placeholder="mis. Basis Data" autocomplete="off"><datalist id="courses">${courses.map((c) => `<option value="${esc(c)}">`).join('')}</datalist>
       <label for="f-dl">Tenggat</label><input type="datetime-local" id="f-dl" value="${inputDT(d.deadline)}">
-      <label>Perkiraan durasi pengerjaan</label>${chips('dur', [30, 60, 120, 180, 240], d.durationMin, (v) => fmtDur(v))}
-      <input type="number" id="f-dur" min="15" step="15" value="${d.durationMin}" style="margin-top:8px" aria-label="Durasi dalam menit">
-      <label>Ukuran blok</label>${chips('blk', [15, 30, 45, 60], d.blockMin, (v) => v + ' menit')}<div class="muted" id="hint" style="font-size:12.5px;margin-top:8px"></div>
+      <label>Perkiraan durasi pengerjaan (menit)</label>${chips('dur', [30, 60, 120, 180, 240], d.durationMin, (v) => fmtDur(v))}
+      <input type="number" id="f-dur" min="15" max="1440" step="15" value="${d.durationMin}" style="margin-top:8px" aria-label="Durasi dalam menit">
+      <div class="block-preview" id="hint"></div>
+      <label>Ukuran blok</label>${chips('blk', [15, 30, 45, 60], d.blockMin, (v) => v + ' menit')}
       <label>Jenis dan bobot</label>${chips('type', ['tugas', 'kuis', 'ujian', 'proyek'], d.type, (v) => v[0].toUpperCase() + v.slice(1))}
       <div style="height:8px"></div>${chips('w', [1, 2, 3], d.weight, (v) => ({ 1: 'Ringan', 2: 'Sedang', 3: 'Berat' }[v]))}
       <label for="f-grade">Bobot nilai (%) — opsional</label><input type="number" id="f-grade" min="0" max="100" value="${d.gradePct || ''}" placeholder="dari silabus, boleh dikosongkan">
@@ -526,22 +762,29 @@
   }
   function hintUpdate() {
     const el = document.getElementById('hint'); if (!el || !UI.addDraft) return;
-    const n = E.splitDuration(UI.addDraft.durationMin, UI.addDraft.blockMin).length;
-    el.textContent = 'Contoh hasil: ' + fmtDur(UI.addDraft.durationMin) + ' → ' + n + ' × ' + UI.addDraft.blockMin + ' menit.';
+    const dur = Math.min(1440, Math.max(0, Math.round(Number(UI.addDraft.durationMin) || 0)));
+    const bm = Math.min(240, Math.max(5, Math.round(Number(UI.addDraft.blockMin) || 30)));
+    const n = E.splitDuration(dur, bm).length;
+    el.innerHTML = n > 0
+      ? `Otomatis dipecah menjadi <b>${n} blok × ${bm} menit</b> di kalendermu.`
+      : 'Masukkan durasi minimal 15 menit.';
   }
   function saveTask() {
     const d = UI.addDraft;
-    d.name = document.getElementById('f-name').value.trim();
-    d.course = document.getElementById('f-course').value.trim();
-    const dl = new Date(document.getElementById('f-dl').value).getTime();
-    d.durationMin = Math.max(15, Math.round(Number(document.getElementById('f-dur').value) / 5) * 5 || 0);
+    d.name = document.getElementById('f-name').value.trim().slice(0, 120);
+    d.course = document.getElementById('f-course').value.trim().slice(0, 120);
+    const dlRaw = document.getElementById('f-dl').value;
+    const dl = parseLocalInputDT(dlRaw);
+    const rawDur = Number(document.getElementById('f-dur').value);
+    if (!Number.isFinite(rawDur) || rawDur < 15) return toast('Durasi minimal 15 menit.');
+    if (rawDur > 1440) return toast('Durasi maksimal 24 jam (1440 menit) per tugas.');
+    d.durationMin = Math.min(1440, Math.max(15, Math.round(rawDur / 5) * 5));
     const g = Number(document.getElementById('f-grade').value);
-    d.gradePct = g > 0 ? Math.min(100, g) : null;
+    d.gradePct = Number.isFinite(g) && g > 0 ? Math.min(100, g) : null;
     if (!d.name) return toast('Nama tugas wajib diisi.');
     if (!d.course) return toast('Mata kuliah wajib diisi.');
-    if (!dl || isNaN(dl)) return toast('Tenggat belum valid.');
+    if (!Number.isFinite(dl) || isNaN(dl)) return toast('Tenggat belum valid.');
     if (dl <= now()) return toast('Tenggat harus di masa depan.');
-    if (d.durationMin < 15) return toast('Durasi minimal 15 menit.');
     d.deadline = dl;
     if (UI.editId) {
       const t = getTask(UI.editId);
@@ -558,7 +801,7 @@
     S.onboarded = true;
     const res = E.schedule({ now: now(), tasks: [t], blocks: S.blocks, fixed: S.fixed, settings: S.settings, idGen: uid });
     S.blocks = S.blocks.concat(res.placed);
-    log('add_task', { id: t.id, blocks: res.placed.length }); log('auto_schedule', { id: t.id });
+    log('add_task', { id: t.id, blocks: res.placed.length, unplaced: (res.unplaced || []).length }); log('auto_schedule', { id: t.id });
     save(); render();
     openResult(t.id, res);
   }
@@ -566,11 +809,14 @@
     UI.sheet = { html: () => {
       const t = getTask(taskId); const bl = S.blocks.filter((b) => b.taskId === taskId).sort((a, b) => a.start - b.start);
       const byDay = {}; bl.forEach((b) => { const k = E.dayStart(b.start); (byDay[k] = byDay[k] || []).push(b); });
+      const unp = res && res.unplaced ? res.unplaced : [];
+      const outsideCount = bl.filter((b) => b.outsideRoutine).length;
       const warn = (res.warnings || []).map((w) => ({
-        kapasitas: `Waktu kosong tidak cukup: kurang ${fmtDur(w.missing)}. Pertimbangkan Plan B atau tambah jam belajar.`,
-        lewat: 'Tenggat sudah lewat.', tanpa_buffer: 'Tenggat terlalu dekat untuk menyisakan cadangan waktu.',
+        kapasitas: unp.length ? `${unp.length} blok (${fmtDur(w.missing)}) belum muat sebelum tenggat dan masuk ke panel "Perlu Dijadwalkan" di Kalender.` : `Waktu kosong tidak cukup: kurang ${fmtDur(w.missing)}.`,
+        lewat: 'Tenggat terlalu dekat; blok masuk ke panel "Perlu Dijadwalkan" agar tetap bisa dipasang.',
+        tanpa_buffer: 'Tenggat mepet, blok dipasang langsung mendekati tenggat.',
       }[w.type])).filter(Boolean);
-      return `<h3>Jadwal otomatis siap</h3><div class="sub">${esc(t.name)} · ${bl.length} blok. Kamu bisa menggesernya di kalender.</div>
+      return `<h3>Jadwal otomatis siap</h3><div class="sub">${esc(t.name)} · ${bl.length} blok terjadwal${outsideCount ? ` (${outsideCount} di luar jam rutin)` : ''}. Kamu bisa menggesernya di kalender.</div>
         ${Object.keys(byDay).map((k) => `<div class="list-line"><span><b>${weekdayDate(Number(k))}</b></span><span>${byDay[k].map((b) => range(b)).join(', ')}</span></div>`).join('')}
         ${warn.map((w) => `<div class="warn">${esc(w)}</div>`).join('')}
         <div style="height:14px"></div><div class="h2" style="margin:0 0 8px">Risiko jika ditunda</div>${impactHtml(t)}
@@ -611,15 +857,25 @@
   function fixedHtml() {
     const d = UI.fixedDraft;
     return `<h3>Tambah jadwal tetap</h3><div class="sub">Berulang tiap minggu. Mesin tidak akan menjadwalkan belajar di sini.</div>
-      <label for="x-name">Nama</label><input type="text" id="x-name" value="${esc(d.name)}" placeholder="mis. Kuliah Basis Data / Tidur siang">
+      <label for="x-name">Nama</label><input type="text" id="x-name" maxlength="120" value="${esc(d.name)}" placeholder="mis. Kuliah Basis Data / Tidur siang">
       <label>Jenis</label><div class="chips">${[['kuliah', 'Kuliah'], ['rutin', 'Rutinitas']].map(([v, l]) => `<span class="chip ${d.type === v ? 'on' : ''}" data-act="fx-type" data-v="${v}">${l}</span>`).join('')}</div>
       <label>Hari</label><div class="chips">${[1, 2, 3, 4, 5, 6, 0].map((i) => `<span class="chip ${d.days.includes(i) ? 'on' : ''}" data-act="fx-day" data-v="${i}">${DAYNAMES[i]}</span>`).join('')}</div>
-      <div class="row" style="gap:12px"><div style="flex:1"><label for="x-start">Mulai</label><input type="time" id="x-start" value="${d.start}"></div><div style="flex:1"><label for="x-end">Selesai</label><input type="time" id="x-end" value="${d.end}"></div></div>
+      <div class="row" style="gap:12px;margin-top:12px">
+        <div class="time-card" data-act="pick-time" data-for="x-start" role="button" tabindex="0"><label for="x-start">Mulai</label><input type="time" id="x-start" value="${esc(d.start)}"></div>
+        <div class="time-card" data-act="pick-time" data-for="x-end" role="button" tabindex="0"><label for="x-end">Selesai</label><input type="time" id="x-end" value="${esc(d.end)}"></div>
+      </div>
       <button class="btn org block" data-act="save-fixed" style="margin-top:18px">Simpan</button>`;
   }
-  function openWin() {
-    UI.sheet = { html: () => `<h3>Tambah jam belajar rutin</h3><div class="sub">Rentang waktu yang kamu mau pakai belajar tiap hari.</div>
-      <div class="row" style="gap:12px"><div style="flex:1"><label for="w-start">Mulai</label><input type="time" id="w-start" value="19:00"></div><div style="flex:1"><label for="w-end">Selesai</label><input type="time" id="w-end" value="21:00"></div></div>
+  function openWin(editIdx) {
+    const idx = Number.isInteger(editIdx) ? editIdx : null;
+    const cur = idx != null ? S.settings.studyWindows[idx] : null;
+    UI.editWinIdx = cur ? idx : null;
+    const sv = cur ? cur.start : '19:00', ev = cur ? cur.end : '21:00';
+    UI.sheet = { html: () => `<h3>${cur ? 'Ubah jam belajar rutin' : 'Tambah jam belajar rutin'}</h3><div class="sub">Ketuk kartu waktu untuk memilih jam belajar tiap hari.</div>
+      <div class="row" style="gap:12px;margin-top:12px">
+        <div class="time-card" data-act="pick-time" data-for="w-start" role="button" tabindex="0"><label for="w-start">Mulai</label><input type="time" id="w-start" value="${esc(sv)}"></div>
+        <div class="time-card" data-act="pick-time" data-for="w-end" role="button" tabindex="0"><label for="w-end">Selesai</label><input type="time" id="w-end" value="${esc(ev)}"></div>
+      </div>
       <button class="btn org block" data-act="save-win" style="margin-top:18px">Simpan</button>` };
     renderSheet();
   }
@@ -650,7 +906,7 @@
   }
   function exportData() {
     const blob = new Blob([JSON.stringify(S, null, 2)], { type: 'application/json' });
-    const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = 'ritme-data-' + new Date().toISOString().slice(0, 10) + '.json';
+    const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = 'ritme-data-' + E.fmtLocalYMD(now()) + '.json';
     document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 1000);
   }
 
@@ -720,7 +976,9 @@
       <div class="row" style="margin-top:12px"><span class="muted small" style="flex:1">Butuh libur sehari? Runtunmu tetap terjaga. Jeda minggu ini ${jedaUsed()}/${jdq}.</span><button class="btn sm ghost" data-act="jeda" ${jeda ? 'disabled' : ''}>${jeda ? 'Jeda aktif' : 'Ambil jeda'}</button></div></div>`;
 
     const list = todays.length ? todays.map((b) => blockCard(b, b.id === nextId)).join('')
-      : `<div class="card empty">${jeda ? 'Hari ini jeda. Blokmu sudah dipindah ke hari berikutnya.' : 'Belum ada blok hari ini.<br>Tambahkan tugas dan jadwal otomatis akan menyusunnya.'}</div>`;
+      : (jeda
+        ? `<div class="card empty">Hari ini jeda. Blokmu sudah dipindah ke hari berikutnya.</div>`
+        : emptyBlocksCardHtml());
 
     const al = alertTasks().slice(0, 3);
     const alerts = al.length ? `<div class="h2">Perlu perhatian <small>${alertTasks().length} tugas</small></div>` + al.map((t) => {
@@ -773,7 +1031,7 @@
   function readDraft() {
     const d = UI.addDraft; if (!d || !document.getElementById('f-name')) return;
     d.name = document.getElementById('f-name').value; d.course = document.getElementById('f-course').value;
-    const dl = new Date(document.getElementById('f-dl').value).getTime(); if (dl) d.deadline = dl;
+    const dl = parseLocalInputDT(document.getElementById('f-dl').value); if (Number.isFinite(dl)) d.deadline = dl;
     d.durationMin = Number(document.getElementById('f-dur').value) || d.durationMin;
     d.gradePct = document.getElementById('f-grade').value;
   }
@@ -803,7 +1061,8 @@
         const d = JSON.parse(rd.result);
         if (!d || d.v !== 1 || !Array.isArray(d.tasks) || !Array.isArray(d.blocks) || !d.settings) throw new Error('format');
         if (!confirm('Ganti semua data di perangkat ini dengan isi berkas?')) return;
-        S = d; if (S.onboarded === undefined) S.onboarded = true; normalize(); history.length = 0; save(); render(); toast('Data dipulihkan.');
+        S = E.migrateState(d, defaults); S.onboarded = S.onboarded === undefined ? true : S.onboarded;
+        normalize(); history.length = 0; save(); render(); toast('Data dipulihkan.');
       } catch (e) { toast('Berkas tidak dikenali. Pakai berkas hasil unduhan dari Ritme.'); }
     };
     rd.readAsText(file);
@@ -890,10 +1149,89 @@
     el.innerHTML = `<button class="testpill" data-act="test-hub">Mode uji · ${esc(S.test.code)}${run ? ' · Skenario ' + run.id + ' berjalan' : ''}</button>`;
   }
 
+  /* ---------- kalender bulanan penuh ---------- */
+  let wasMonthOpen = false;
+  function openMonthCal() {
+    cleanupDragUI();
+    const d = new Date(UI.calDay || now());
+    UI.monthCursor = new Date(d.getFullYear(), d.getMonth(), 1).getTime();
+    UI.monthOpen = true;
+    renderMonthModal();
+  }
+  function closeMonthModal(fromPop) {
+    UI.monthOpen = false;
+    renderMonthModal();
+    if (!fromPop && history.state && history.state.ritme === 'month') {
+      try { skipNextPop++; history.back(); } catch (e) { skipNextPop = Math.max(0, skipNextPop - 1); }
+    }
+  }
+  function renderMonthModal(dir) {
+    const w = document.getElementById('monthWrap');
+    if (!w) return;
+    if (!UI.monthOpen) { wasMonthOpen = false; w.innerHTML = ''; return; }
+    if (!wasMonthOpen) {
+      wasMonthOpen = true;
+      if (!history.state || history.state.ritme !== 'month') pushNavHistory('month');
+    }
+    const cur = new Date(UI.monthCursor || UI.calDay || now());
+    const y = cur.getFullYear(), m = cur.getMonth();
+    const startWd = (new Date(y, m, 1).getDay() + 6) % 7; // Sen=0 .. Min=6
+    const daysInMonth = new Date(y, m + 1, 0).getDate();
+    const totalCells = 42; // selalu 6 baris agar tinggi panel tetap stabil saat pindah bulan
+    const today = E.dayStart(now());
+    const blockDays = new Set(S.blocks.map((b) => E.dayStart(b.start)));
+    const dlDays = new Set(activeTasks().filter((t) => !E.isTaskDone(t, S.blocks)).map((t) => E.dayStart(t.deadline)));
+    let cells = '';
+    for (let i = 0; i < totalCells; i++) {
+      const dayNum = i - startWd + 1;
+      if (dayNum < 1 || dayNum > daysInMonth) {
+        cells += '<div class="mday empty" aria-hidden="true"></div>';
+        continue;
+      }
+      const ts = new Date(y, m, dayNum).getTime();
+      const isToday = ts === today, isAct = ts === UI.calDay;
+      const hasBlk = blockDays.has(ts), hasDl = dlDays.has(ts);
+      cells += `<button class="mday ${isToday ? 'today' : ''} ${isAct ? 'active' : ''}" data-act="month-pick" data-date="${ts}" aria-label="${weekdayDate(ts)}">
+        <span>${dayNum}</span>
+        <i class="mpips">${hasBlk ? '<b class="mpip has-blk"></b>' : ''}${hasDl ? '<b class="mpip has-dl"></b>' : ''}</i>
+      </button>`;
+    }
+    const label = `${MONTHNAMES[m]} ${y}`;
+    const existingGrid = w.querySelector('.month-grid');
+    const existingTitle = w.querySelector('.month-label');
+    if (existingGrid && existingTitle) {
+      existingTitle.textContent = label;
+      existingGrid.innerHTML = cells;
+      if (dir) {
+        existingGrid.classList.remove('slide-next', 'slide-prev');
+        void existingGrid.offsetWidth;
+        existingGrid.classList.add(dir > 0 ? 'slide-next' : 'slide-prev');
+      }
+      return;
+    }
+    w.innerHTML = `<div class="month-backdrop" data-act="close-month"></div>
+      <div class="month-panel" role="dialog" aria-modal="true" aria-label="Kalender bulanan">
+        <div class="month-top">
+          <button class="back-btn" data-act="close-month" aria-label="Kembali">${ICON.back}<span>Kembali</span></button>
+          <div class="month-nav">
+            <button class="arrow" data-act="month-nav" data-d="-1" aria-label="Bulan sebelumnya">‹</button>
+            <b class="month-label">${label}</b>
+            <button class="arrow" data-act="month-nav" data-d="1" aria-label="Bulan berikutnya">›</button>
+          </div>
+        </div>
+        <div class="month-wd">${['Sen', 'Sel', 'Rab', 'Kam', 'Jum', 'Sab', 'Min'].map((d) => `<span>${d}</span>`).join('')}</div>
+        <div class="month-grid">${cells}</div>
+        <div class="month-legend">
+          <span><b class="mpip has-blk"></b> Ada blok belajar</span>
+          <span><b class="mpip has-dl"></b> Ada tenggat</span>
+          <button class="btn sm ghost" data-act="month-today">Hari ini</button>
+        </div>
+      </div>`;
+  }
+
   /* ---------- data awal & normalisasi ---------- */
   function normalize() {
-    S.settings = { ...defaults().settings, ...S.settings };
-    S.ui = S.ui || {}; S.jeda = S.jeda || {}; S.log = S.log || []; S.checkin = S.checkin || {}; S.createdAt = S.createdAt || Date.now();
+    S = E.migrateState(S, defaults);
   }
 
   const extraHandlers = {
@@ -973,28 +1311,113 @@
 
   const handlers = {
     tab: (el) => {
+      cleanupDragUI();
       const next = el.dataset.tab;
-      if (UI.tab !== next) {
+      const changed = UI.tab !== next;
+      if (changed) {
         const v = document.getElementById('view');
         if (v) v.scrollTop = 0;
+        UI.tab = next;
+        UI.openTask = null;
+        if (next !== 'today') pushNavHistory('tab');
       }
-      UI.tab = next; UI.openTask = null; render();
+      render({ anim: changed });
+    },
+    'nav-back': () => {
+      cleanupDragUI();
+      if (history.state && history.state.ritme === 'tab') {
+        try { history.back(); return; } catch (e) { /* fallback */ }
+      }
+      UI.tab = 'today'; UI.openTask = null;
+      const v = document.getElementById('view'); if (v) v.scrollTop = 0;
+      render({ anim: true });
+    },
+    back: () => {
+      if (UI.reflect && UI.reflect.step === 2) { UI.reflect.step = 1; renderSheet(); return; }
+      if (UI.monthOpen) {
+        if (history.state && history.state.ritme === 'month') { try { history.back(); return; } catch (e) { /* fallback */ } }
+        closeMonthModal(true); return;
+      }
+      if (UI.sheet) {
+        if (history.state && history.state.ritme === 'sheet') { try { history.back(); return; } catch (e) { /* fallback */ } }
+        closeSheet(true); return;
+      }
+      handlers['nav-back']();
+    },
+    'open-month': () => openMonthCal(),
+    'close-month': () => {
+      if (history.state && history.state.ritme === 'month') { try { history.back(); return; } catch (e) { /* fallback */ } }
+      closeMonthModal(true);
+    },
+    'month-nav': (el) => {
+      const d = Number(el.dataset.d) || 0;
+      const cur = new Date(UI.monthCursor || UI.calDay || now());
+      cur.setMonth(cur.getMonth() + d);
+      UI.monthCursor = new Date(cur.getFullYear(), cur.getMonth(), 1).getTime();
+      renderMonthModal(d);
+    },
+    'month-today': () => {
+      const t0 = E.dayStart(now()), d = new Date(t0);
+      const nextCursor = new Date(d.getFullYear(), d.getMonth(), 1).getTime();
+      const dir = nextCursor > (UI.monthCursor || nextCursor) ? 1 : nextCursor < (UI.monthCursor || nextCursor) ? -1 : 0;
+      UI.monthCursor = nextCursor;
+      renderMonthModal(dir);
+    },
+    'month-pick': (el) => {
+      cleanupDragUI();
+      const ts = Number(el.dataset.date);
+      closeMonthModal();
+      UI.tab = 'cal';
+      S.settings.calView = 'grid';
+      UI.calDay = ts;
+      UI.calScrolled = null;
+      save();
+      render({ anim: true });
+    },
+    'rescue-place': (el) => {
+      const id = el.dataset.id, dur = Math.max(5, Number(el.dataset.dur) || 30);
+      const t = getTask(id); if (!t) return;
+      const t0 = E.ceil30(now()), today = E.dayStart(t0);
+      let found = null;
+      for (let i = 0; i <= 14; i++) {
+        const day = E.addDays(today, i);
+        const minBound = i === 0 ? t0 : day;
+        const nearMin = i === 0 ? minOfDay(t0) : (S.settings.studyWindows[0] ? E.toMin(S.settings.studyWindows[0].start) : 8 * 60);
+        const s = E.findSlot(day, dur, nearMin, S, minBound, null);
+        if (s != null) { found = s; break; }
+      }
+      if (!found) return toast('Tidak ada slot kosong dalam 14 hari ke depan.');
+      UI.tab = 'cal';
+      S.settings.calView = 'grid';
+      UI.calDay = E.dayStart(found);
+      UI.calScrolled = null;
+      UI.scrollToMin = minOfDay(found);
+      act('Blok dipasang ke ' + slotLabel(found), () => {
+        S.blocks.push({
+          id: uid(), taskId: t.id, start: found, dur, done: false, locked: true, moved: true,
+          outsideRoutine: !E.isInStudyWindow(found, dur, S.settings),
+        });
+        log('rescue_place', { id: t.id, start: found });
+      });
     },
     add: () => openAdd(),
-    close: () => closeSheet(),
+    close: () => {
+      if (history.state && history.state.ritme === 'sheet') { try { history.back(); return; } catch (e) { /* fallback */ } }
+      closeSheet(true);
+    },
     undo: () => undo(),
     alerts: () => openAlerts(),
-    calday: (el) => { UI.calDay = Number(el.dataset.date); UI.calScrolled = null; render(); },
-    week: (el) => { UI.calDay = E.addDays(UI.calDay, Number(el.dataset.d)); UI.calScrolled = null; render(); },
-    today: () => { UI.calDay = E.dayStart(now()); UI.calScrolled = null; render(); },
-    'show-cal': (el) => { closeSheet(); UI.tab = 'cal'; UI.calDay = Number(el.dataset.date); UI.calScrolled = null; render(); },
+    calday: (el) => { cleanupDragUI(); UI.calDay = Number(el.dataset.date); UI.calScrolled = null; render(); },
+    week: (el) => { cleanupDragUI(); UI.calDay = E.addDays(UI.calDay, Number(el.dataset.d)); UI.calScrolled = null; render(); },
+    today: () => { cleanupDragUI(); UI.calDay = E.dayStart(now()); UI.calScrolled = null; render(); },
+    'show-cal': (el) => { closeSheet(); UI.tab = 'cal'; UI.calDay = Number(el.dataset.date); UI.calScrolled = null; render({ anim: true }); },
     replan: () => replanAll(),
     'replan-close': () => { closeSheet(); replanAll(); },
     'undo-close': () => { closeSheet(); undo(); },
     calmenu: () => openCalMenu(),
     calmode: (el) => { S.settings.calMode = el.dataset.v; save(); renderSheet(); render(); },
     'coach-ok': (el) => { S.ui[el.dataset.k || 'coachGrid'] = true; save(); render(); },
-    calview: (el) => { S.settings.calView = el.dataset.v; UI.calScrolled = null; save(); render(); },
+    calview: (el) => { cleanupDragUI(); S.settings.calView = el.dataset.v; UI.calScrolled = null; save(); render(); },
     more: () => { UI.moreOpen = !UI.moreOpen; renderSheet(); },
     'move-to': (el) => { closeSheet(); moveBlock(el.dataset.id, Number(el.dataset.ts), 'saran'); },
     'replan-task': (el) => { closeSheet(); replanAll([el.dataset.id], 'Tugas disusun ulang'); },
@@ -1004,40 +1427,46 @@
       const ids = [...new Set(S.blocks.filter((b) => E.dayStart(b.start) === day && !b.done).map((b) => b.taskId))].filter((id) => !getTask(id).planB);
       if (!ids.length) return toast('Tidak ada tugas yang perlu Plan B hari ini.');
       if (!planBGuard(ids.length)) return;
+      UI.justPlanB = true;
       act('Plan B diterapkan untuk ' + ids.length + ' tugas', () => {
         ids.forEach((id) => { const t = getTask(id); const bm = t.blockMin || S.settings.blockMin; t.fullDurationMin = t.fullDurationMin || t.durationMin;
           t.durationMin = Math.max(Math.ceil(t.fullDurationMin * t.minPct / bm) * bm, E.doneMin(t, S.blocks)); t.planB = true; S.blocks = E.replan(S, now(), uid, [id]).blocks; trim(t); log('plan_b_on', { id }); });
       });
     },
-    'planb-task': (el) => { const t = getTask(el.dataset.id); closeSheet(); togglePlanB(t.id, !t.planB); },
+    'planb-task': (el) => { const t = getTask(el.dataset.id); closeSheet(); UI.justPlanB = !t.planB; togglePlanB(t.id, !t.planB); },
     'open-block': (el) => { if (!el.closest('.check,.brow')) openBlockSheet(el.dataset.id); },
-    'toggle-done': (el) => { const b = getBlock(el.dataset.id); act(b.done ? 'Blok dibuka lagi' : 'Blok selesai', () => { b.done = !b.done; log(b.done ? 'done_block' : 'undone_block', { id: b.id }); }); if (UI.sheet) closeSheet(); },
+    'toggle-done': (el) => {
+      const b = getBlock(el.dataset.id); if (!b) return;
+      if (!b.done) UI.justDoneId = b.id;
+      act(b.done ? 'Blok dibuka lagi' : 'Blok selesai', () => { b.done = !b.done; log(b.done ? 'done_block' : 'undone_block', { id: b.id }); });
+      if (UI.sheet) closeSheet();
+    },
     'start-block': (el) => startSession(el.dataset.id),
-    'finish-session': (el) => { clearInterval(UI.timer); const b = getBlock(el.dataset.id); closeSheet(); act('Sesi selesai, progres tercatat', () => { b.done = true; log('done_block', { id: b.id }); }); },
+    'finish-session': (el) => { clearInterval(UI.timer); const b = getBlock(el.dataset.id); UI.justDoneId = b.id; closeSheet(); act('Sesi selesai, progres tercatat', () => { b.done = true; log('done_block', { id: b.id }); }); },
     postpone: (el) => openReflect(el.dataset.id),
     reason: (el) => { UI.reflect.reason = el.dataset.v; UI.reflect.step = 2; renderSheet(); },
     'postpone-cancel': (el) => { log('postpone_cancel', { id: el.dataset.id }); startSession(el.dataset.id, 15); },
     'postpone-confirm': (el) => {
       const b = getBlock(el.dataset.id), slot = nextSlotFor(b); if (!slot) return;
-      closeSheet(); act('Blok digeser ke ' + E.fmtDayShort(slot) + ' ' + fmtT(slot), () => { b.start = slot; b.locked = false; log('postpone_confirm', { id: b.id, reason: (UI.reflect || {}).reason }); });
+      closeSheet(); act('Blok digeser ke ' + E.fmtDayShort(slot) + ' ' + fmtT(slot), () => { b.start = slot; b.locked = false; b.outsideRoutine = !E.isInStudyWindow(slot, b.dur, S.settings); log('postpone_confirm', { id: b.id, reason: (UI.reflect || {}).reason }); });
     },
     tomorrow: (el) => {
       const b = getBlock(el.dataset.id), day = E.addDays(E.dayStart(b.start), 1);
       const slot = E.findSlot(day, b.dur, minOfDay(b.start), S, now(), b.id);
       if (!slot) return toast('Tidak ada slot kosong besok.');
       const t = getTask(b.taskId); if (t && slot + b.dur * MIN > t.deadline) return toast('Besok sudah melewati tenggat.');
-      closeSheet(); act('Blok dipindah ke besok ' + fmtT(slot), () => { b.start = slot; b.locked = true; b.moved = true; log('move_block', { id: b.id }); });
+      closeSheet(); act('Blok dipindah ke besok ' + fmtT(slot), () => { b.start = slot; b.locked = true; b.moved = true; b.outsideRoutine = !E.isInStudyWindow(slot, b.dur, S.settings); log('move_block', { id: b.id }); });
     },
     split: (el) => {
       const b = getBlock(el.dataset.id); closeSheet();
       act('Blok dipecah jadi 2', () => {
         const a = Math.max(5, Math.floor(b.dur / 2 / 5) * 5), rest = b.dur - a; b.dur = a; b.moved = true;
-        S.blocks.push({ id: uid(), taskId: b.taskId, start: b.start + a * MIN, dur: rest, done: false, locked: b.locked, moved: true }); log('split_block', { id: b.id });
+        S.blocks.push({ id: uid(), taskId: b.taskId, start: b.start + a * MIN, dur: rest, done: false, locked: b.locked, moved: true, outsideRoutine: !E.isInStudyWindow(b.start + a * MIN, rest, S.settings) }); log('split_block', { id: b.id });
       });
     },
     merge: (el) => {
       const b = getBlock(el.dataset.id), nx = S.blocks.find((x) => x.taskId === b.taskId && x.start === b.start + b.dur * MIN && !x.done); if (!nx) return;
-      closeSheet(); act('Blok digabung', () => { b.dur += nx.dur; b.moved = true; S.blocks = S.blocks.filter((x) => x.id !== nx.id); log('merge_block', { id: b.id }); });
+      closeSheet(); act('Blok digabung', () => { b.dur += nx.dur; b.moved = true; b.outsideRoutine = !E.isInStudyWindow(b.start, b.dur, S.settings); S.blocks = S.blocks.filter((x) => x.id !== nx.id); log('merge_block', { id: b.id }); });
     },
     lock: (el) => { const b = getBlock(el.dataset.id); closeSheet(); act(b.locked ? 'Kunci dibuka' : 'Blok dikunci', () => { b.locked = !b.locked; }); },
     'open-task': (el) => { openTaskSheet(el.dataset.id); },
@@ -1055,7 +1484,7 @@
       if (g === 'type') { d.type = v; d.weight = { tugas: 2, kuis: 2, ujian: 3, proyek: 3 }[v]; }
       if (g === 'w') d.weight = Number(v);
       d.name = document.getElementById('f-name').value; d.course = document.getElementById('f-course').value;
-      const dl = new Date(document.getElementById('f-dl').value).getTime(); if (dl) d.deadline = dl;
+      const dl = parseLocalInputDT(document.getElementById('f-dl').value); if (Number.isFinite(dl)) d.deadline = dl;
       d.durationMin = Number(document.getElementById('f-dur').value) || d.durationMin;
       d.gradePct = document.getElementById('f-grade').value;
       renderSheet(); hintUpdate();
@@ -1067,14 +1496,34 @@
     'fx-type': (el) => { UI.fixedDraft.name = document.getElementById('x-name').value; UI.fixedDraft.type = el.dataset.v; renderSheet(); },
     'fx-day': (el) => { const d = UI.fixedDraft, v = Number(el.dataset.v); d.name = document.getElementById('x-name').value; d.start = document.getElementById('x-start').value; d.end = document.getElementById('x-end').value; d.days = d.days.includes(v) ? d.days.filter((x) => x !== v) : d.days.concat(v); renderSheet(); },
     'save-fixed': () => {
-      const d = UI.fixedDraft; d.name = document.getElementById('x-name').value.trim(); d.start = document.getElementById('x-start').value; d.end = document.getElementById('x-end').value;
+      const d = UI.fixedDraft; d.name = document.getElementById('x-name').value.trim().slice(0, 120); d.start = document.getElementById('x-start').value; d.end = document.getElementById('x-end').value;
       if (!d.name) return toast('Nama wajib diisi.'); if (!d.days.length) return toast('Pilih minimal satu hari.');
       if (!d.start || !d.end || E.toMin(d.end) <= E.toMin(d.start)) return toast('Jam selesai harus setelah jam mulai.');
       S.fixed.push({ id: uid(), ...d }); closeSheet(); save(); replanAll(null, 'Jadwal tetap ditambahkan, blok disesuaikan');
     },
     'del-fixed': (el) => { S.fixed = S.fixed.filter((f) => f.id !== el.dataset.id); save(); replanAll(null, 'Jadwal tetap dihapus'); },
-    'add-win': () => openWin(),
-    'save-win': () => { const s = document.getElementById('w-start').value, e = document.getElementById('w-end').value; if (!s || !e || E.toMin(e) <= E.toMin(s)) return toast('Rentang waktu belum valid.'); S.settings.studyWindows.push({ start: s, end: e }); closeSheet(); save(); render(); },
+    'add-win': () => openWin(null),
+    'edit-win': (el) => openWin(Number(el.dataset.i)),
+    'pick-time': (el, e) => {
+      const inp = document.getElementById(el.dataset.for);
+      if (!inp) return;
+      if (e && e.target === inp) return;
+      inp.focus({ preventScroll: true });
+      if (typeof inp.showPicker === 'function') {
+        try { inp.showPicker(); } catch (err) { /* abaikan */ }
+      }
+    },
+    'save-win': () => {
+      const s = document.getElementById('w-start').value, e = document.getElementById('w-end').value;
+      if (!s || !e || E.toMin(e) <= E.toMin(s)) return toast('Rentang waktu belum valid.');
+      if (UI.editWinIdx != null && S.settings.studyWindows[UI.editWinIdx]) {
+        S.settings.studyWindows[UI.editWinIdx] = { start: s, end: e };
+        UI.editWinIdx = null;
+      } else {
+        S.settings.studyWindows.push({ start: s, end: e });
+      }
+      closeSheet(); save(); render();
+    },
     'del-win': (el) => { S.settings.studyWindows.splice(Number(el.dataset.i), 1); save(); render(); },
     export: () => exportData(),
     seed: () => { if (confirm('Ganti semua data dengan data contoh?')) { S = seed(); normalize(); history.length = 0; save(); render(); toast('Data contoh dimuat.'); } },
@@ -1088,13 +1537,33 @@
     const fn = handlers[el.dataset.act]; if (!fn) return;
     // klik pada tombol di dalam kartu tidak boleh memicu kartu
     if (el.dataset.act === 'open-block' && e.target.closest('.check,.brow')) return;
-    e.preventDefault(); e.stopPropagation(); fn(el, e);
+    if (!e.target.matches('input, select, textarea')) e.preventDefault();
+    e.stopPropagation(); fn(el, e);
   });
   document.addEventListener('input', (e) => {
     if (!UI.addDraft) return;
     if (e.target.id === 'f-dur') { UI.addDraft.durationMin = Number(e.target.value) || 0; hintUpdate(); }
   });
-  document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && UI.sheet) closeSheet(); });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') {
+      if (UI.monthOpen) handlers['close-month']();
+      else if (UI.sheet) handlers.close();
+    }
+  });
+  window.addEventListener('popstate', (e) => {
+    cleanupDragUI();
+    if (skipNextPop > 0) { skipNextPop--; return; }
+    if (UI.monthOpen) { closeMonthModal(true); return; }
+    if (UI.sheet) { closeSheet(true); return; }
+    const targetTab = (e.state && e.state.tab) || 'today';
+    if (UI.tab !== targetTab) {
+      const v = document.getElementById('view'); if (v) v.scrollTop = 0;
+      UI.tab = targetTab; UI.openTask = null;
+      render({ anim: true });
+    }
+  });
+  window.addEventListener('blur', cleanupDragUI);
+  document.addEventListener('visibilitychange', () => { if (document.hidden) cleanupDragUI(); });
   document.getElementById('impfile').addEventListener('change', (e) => { const f = e.target.files[0]; if (f) importData(f); e.target.value = ''; });
 
   /* segarkan tiap menit (garis waktu sekarang, blok terlewat) */

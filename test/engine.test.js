@@ -205,3 +205,104 @@ test('ekspor ics: format valid dan hanya blok yang belum selesai', () => {
   assert.ok(!ics.includes('UID:blk-' + placed[0].id + '@'));
   assert.ok(/DTSTART:\d{8}T\d{6}Z/.test(ics));
 });
+
+test('3-Tier Fallback: deadline sebelum jam belajar rutin tidak menjadi 0/0', () => {
+  const nowMorning = at(23, 10, 10); // 10:10, rutin 19:00-21:00
+  const t = task({ durationMin: 60, deadline: at(23, 12, 0), blockMin: 30 });
+  const r = E.schedule({ now: nowMorning, tasks: [t], blocks: [], fixed: [], settings: { ...S, dayStart: '00:00', dayEnd: '24:00' }, idGen: gen() });
+  assert.strictEqual(r.placed.length, 2);
+  assert.strictEqual(r.unplaced.length, 0);
+  // waktu sekarang 10:10 dibulatkan naik ke 10:30, dan ditandai di luar jam rutin
+  assert.strictEqual(r.placed[0].start, at(23, 10, 30));
+  assert.strictEqual(r.placed[1].start, at(23, 11, 0));
+  assert.ok(r.placed.every((b) => b.outsideRoutine === true));
+});
+
+test('3-Tier Fallback: jam belajar rutin kosong tetap menjadwalkan dari ceil30(now)', () => {
+  const nowMid = at(23, 13, 5); // 13:05 -> ceil30 = 13:30
+  const sNoWin = { ...S, dayStart: '00:00', dayEnd: '24:00', studyWindows: [] };
+  const t = task({ durationMin: 60, deadline: at(23, 15, 0), blockMin: 30 });
+  const r = E.schedule({ now: nowMid, tasks: [t], blocks: [], fixed: [], settings: sNoWin, idGen: gen() });
+  assert.strictEqual(r.placed.length, 2);
+  assert.strictEqual(r.placed[0].start, at(23, 13, 30));
+  assert.ok(r.placed.every((b) => b.outsideRoutine === true));
+});
+
+test('3-Tier Rescue: blok yang tidak muat atau tenggat lewat masuk ke unplaced bank', () => {
+  const busyAll = [{ id: 'f_all', name: 'Sibuk', days: [1], start: '00:00', end: '24:00' }];
+  const tFull = task({ id: 'tf', durationMin: 60, deadline: at(23, 15) });
+  const r1 = E.schedule({ now: at(23, 10), tasks: [tFull], blocks: [], fixed: busyAll, settings: { ...S, dayStart: '00:00', dayEnd: '24:00' }, idGen: gen() });
+  assert.strictEqual(r1.placed.length, 0);
+  assert.strictEqual(r1.unplaced.length, 2);
+
+  const tLate = task({ id: 'tl', durationMin: 60, deadline: at(23, 7) });
+  const r2 = E.schedule({ now: at(23, 10), tasks: [tLate], blocks: [], fixed: [], settings: { ...S, dayStart: '00:00', dayEnd: '24:00' }, idGen: gen() });
+  assert.strictEqual(r2.unplaced.length, 2);
+  assert.strictEqual(r2.unplaced[0].reason, 'lewat');
+});
+
+test('penjadwalan & cek bentrok di sekitar tengah malam (23:30–00:30)', () => {
+  const s24 = { ...S, dayStart: '00:00', dayEnd: '24:00' };
+  const nowNight = at(23, 23, 10); // 23:10 -> ceil30 = 23:30
+  const dlNext = at(24, 0, 30); // 00:30 besok
+  const t = task({ durationMin: 60, deadline: dlNext, blockMin: 30 });
+  const r = E.schedule({ now: nowNight, tasks: [t], blocks: [], fixed: [], settings: s24, idGen: gen() });
+  assert.strictEqual(r.placed.length, 2);
+  assert.strictEqual(r.placed[0].start, at(23, 23, 30));
+  assert.strictEqual(r.placed[1].start, at(24, 0, 0));
+
+  // bentrok lintas tengah malam: fixed besok 00:00-01:00 harus terdeteksi untuk blok 23:45 (30m)
+  const fxNextMidnight = [{ id: 'fm', name: 'Tidur', days: [2], start: '00:00', end: '01:00' }]; // Selasa 24 Nov
+  assert.ok(E.conflict(at(23, 23, 45), 30, { fixed: fxNextMidnight, blocks: [] }, null) !== null);
+  assert.strictEqual(E.conflict(at(23, 23, 30), 30, { fixed: fxNextMidnight, blocks: [] }, null), null);
+});
+
+test('bentrok slot: findSlot melakukan auto-snap ke slot kosong 30 menit terdekat', () => {
+  const s24 = { ...S, dayStart: '00:00', dayEnd: '24:00' };
+  const day = E.dayStart(at(24, 12));
+  const existing = [
+    { id: 'b1', taskId: 't1', start: at(24, 14, 0), dur: 30, done: false },
+    { id: 'b2', taskId: 't1', start: at(24, 14, 30), dur: 30, done: false },
+  ];
+  const slot = E.findSlot(day, 30, 14 * 60 + 5, { fixed: [], settings: s24, blocks: existing }, NOW, 'dragged');
+  assert.ok(slot === at(24, 13, 30) || slot === at(24, 15, 0));
+  assert.strictEqual(E.conflict(slot, 30, { fixed: [], blocks: existing }, 'dragged'), null);
+});
+
+test('input ekstrem, zona waktu lokal YYYY-MM-DD, dan batas aman loop', () => {
+  assert.deepStrictEqual(E.splitDuration(NaN, 30), []);
+  assert.deepStrictEqual(E.splitDuration(-100, 30), []);
+  assert.ok(E.splitDuration(1e9, 30).length <= 350);
+  assert.ok(E.splitDuration(60, 0).length > 0);
+
+  // horizon jauh (tahun 2099) tidak hang
+  const far = E.schedule({ now: NOW, tasks: [task({ deadline: new Date(2099, 0, 1, 12, 0).getTime(), durationMin: 60 })], blocks: [], fixed: [], settings: { ...S, dayStart: '00:00', dayEnd: '24:00' }, idGen: gen() });
+  assert.strictEqual(far.placed.length, 2);
+
+  // parsing YYYY-MM-DD konsisten waktu lokal (jam 00:00 lokal, tidak bergeser hari)
+  const localMid = E.parseLocalDT('2026-12-10');
+  assert.strictEqual(E.fmtLocalYMD(localMid), '2026-12-10');
+  assert.strictEqual(new Date(localMid).getHours(), 0);
+  assert.ok(Number.isNaN(E.parseLocalDT('2026-02-30')));
+});
+
+test('migrasi localStorage lama (07:00–21:00) dan data korup aman ke skema 24 jam', () => {
+  const legacy = JSON.stringify({
+    v: 1,
+    settings: { dayStart: '07:00', dayEnd: '21:00', studyWindows: [{ start: '19:00', end: '21:00' }] },
+    tasks: [{ id: 't1', name: 'Tugas Lama', course: 'AI', deadline: at(26, 20), durationMin: 60 }],
+    blocks: [{ id: 'b1', taskId: 't1', start: at(25, 19, 0), dur: 30, done: false }],
+    fixed: [],
+  });
+  const migrated = E.migrateState(legacy);
+  assert.strictEqual(migrated.schemaVersion, E.CURRENT_SCHEMA);
+  assert.strictEqual(migrated.settings.dayStart, '00:00');
+  assert.strictEqual(migrated.settings.dayEnd, '24:00');
+  assert.strictEqual(migrated.blocks[0].outsideRoutine, false);
+
+  const corrupt = E.migrateState('{bukan json valid');
+  assert.strictEqual(corrupt.schemaVersion, E.CURRENT_SCHEMA);
+  assert.strictEqual(corrupt.settings.dayStart, '00:00');
+  assert.strictEqual(corrupt.settings.dayEnd, '24:00');
+  assert.deepStrictEqual(corrupt.tasks, []);
+});
