@@ -1,5 +1,5 @@
 /* Service worker Ritme: menyimpan berkas aplikasi agar bisa dipakai offline. */
-const CACHE = 'ritme-v4';
+const CACHE = 'ritme-v5';
 const FILES = ['./', 'index.html', 'styles.css', 'engine.js', 'app.js', 'manifest.webmanifest',
   'icons/icon-192.png', 'icons/icon-512.png', 'icons/icon-maskable-512.png'];
 

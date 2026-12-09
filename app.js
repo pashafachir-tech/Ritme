@@ -109,17 +109,27 @@
   }
 
   /* ================= tampilan utama ================= */
+  function restoreScroll(v, scroll, winX, winY) {
+    if (typeof v.scrollTo === 'function') {
+      try { v.scrollTo({ top: scroll, behavior: 'instant' }); } catch (e) { v.scrollTop = scroll; }
+    } else {
+      v.scrollTop = scroll;
+    }
+    if (window.scrollX !== winX || window.scrollY !== winY) {
+      try { window.scrollTo({ left: winX, top: winY, behavior: 'instant' }); } catch (e) { window.scrollTo(winX, winY); }
+    }
+  }
   function render() {
     applyTheme();
     const v = document.getElementById('view');
-    const scroll = v.scrollTop;
+    const scroll = v.scrollTop, winX = window.scrollX, winY = window.scrollY;
     v.innerHTML = ({ today: viewToday, cal: viewCal, tasks: viewTasks, set: viewSettings })[UI.tab]();
-    v.scrollTop = UI.tab === 'cal' ? 0 : scroll;
     document.getElementById('nav').innerHTML = [
       ['today', ICON.home, 'Hari ini'], ['cal', ICON.cal, 'Kalender'], ['add', ICON.plus, 'Tambah tugas'], ['tasks', ICON.list, 'Tugas'], ['set', ICON.cog, 'Pengaturan'],
     ].map(([k, ic, lb]) => k === 'add'
       ? `<button class="fab" data-act="add" aria-label="${lb}">${ic}</button>`
       : `<button class="${UI.tab === k ? 'on' : ''}" data-act="tab" data-tab="${k}" aria-label="${lb}">${ic}</button>`).join('');
+    restoreScroll(v, scroll, winX, winY);
     if (UI.tab === 'cal') { afterCal(); }
     renderSheet(); renderOnb(); renderTestbar();
   }
@@ -962,7 +972,14 @@
   };
 
   const handlers = {
-    tab: (el) => { UI.tab = el.dataset.tab; UI.openTask = null; render(); },
+    tab: (el) => {
+      const next = el.dataset.tab;
+      if (UI.tab !== next) {
+        const v = document.getElementById('view');
+        if (v) v.scrollTop = 0;
+      }
+      UI.tab = next; UI.openTask = null; render();
+    },
     add: () => openAdd(),
     close: () => closeSheet(),
     undo: () => undo(),
@@ -1071,7 +1088,7 @@
     const fn = handlers[el.dataset.act]; if (!fn) return;
     // klik pada tombol di dalam kartu tidak boleh memicu kartu
     if (el.dataset.act === 'open-block' && e.target.closest('.check,.brow')) return;
-    e.stopPropagation(); fn(el, e);
+    e.preventDefault(); e.stopPropagation(); fn(el, e);
   });
   document.addEventListener('input', (e) => {
     if (!UI.addDraft) return;
